@@ -1,0 +1,30 @@
+[
+  {
+    "id": "demo-pro-open",
+    "name": "Avery Park",
+    "tier": "pro",
+    "contractStatus": "monthly",
+    "invoice": { "id": "INV-1001", "amountCents": 4800, "currency": "USD", "paidDaysAgo": 3, "refundStatus": "none" }
+  },
+  {
+    "id": "demo-basic-expired",
+    "name": "Jordan Ellis",
+    "tier": "basic",
+    "contractStatus": "monthly",
+    "invoice": { "id": "INV-1002", "amountCents": 1200, "currency": "USD", "paidDaysAgo": 10, "refundStatus": "none" }
+  },
+  {
+    "id": "demo-pro-contract",
+    "name": "Sam Chen",
+    "tier": "pro",
+    "contractStatus": "annual-locked",
+    "invoice": { "id": "INV-1003", "amountCents": 4800, "currency": "USD", "paidDaysAgo": 2, "refundStatus": "none" }
+  },
+  {
+    "id": "demo-pro-refunded",
+    "name": "Robin Díaz",
+    "tier": "pro",
+    "contractStatus": "monthly",
+    "invoice": { "id": "INV-1004", "amountCents": 4800, "currency": "USD", "paidDaysAgo": 1, "refundStatus": "refunded" }
+  }
+]
