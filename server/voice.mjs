@@ -13,6 +13,8 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
   let totalBytes = 0;
   let generation = 0;
   let playback;
+  let activeTurn;
+  let lastPlayback;
   const pendingCommits = [];
   const utterances = new Map();
 
@@ -23,6 +25,13 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
   function interrupt() {
     generation += 1;
     playback?.abort();
+    if (lastPlayback) record(lastPlayback, { playback: 'interrupted' });
+    lastPlayback = undefined;
+  }
+
+  function record(id, values) {
+    if (!config.recordAudio) return;
+    void config.recordAudio(id, values).then(() => send({ type: 'playback.updated', turnId: id })).catch(() => {});
   }
 
   function fail(message) {
@@ -45,7 +54,13 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
   })));
 
   provider.on('message', async (raw) => {
-    const event = JSON.parse(raw.toString());
+    let event;
+    try {
+      event = JSON.parse(raw.toString());
+    } catch {
+      fail('The transcription provider sent an invalid event.');
+      return;
+    }
     switch (event.type) {
       case 'session.updated':
       case 'transcription_session.updated':
@@ -67,12 +82,12 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
         const turn = utterances.get(event.item_id);
         utterances.delete(event.item_id);
         if (!turn) break;
-        const text = event.transcript.trim();
+        const text = typeof event.transcript === 'string' ? event.transcript.trim() : '';
         send({ type: 'transcript.final', id: turn.id, text });
         if (!text) {
           send({ type: 'speech.ended', id: turn.id });
         } else if (turn.generation === generation) {
-          await speak(turn.id);
+          await reply(turn, text);
         }
         break;
       }
@@ -93,12 +108,39 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
     if (client.readyState === WebSocket.OPEN) fail('The transcription connection closed.');
   });
 
-  async function speak(id) {
-    playback?.abort();
-    const controller = new AbortController();
-    playback = controller;
+  function reply(turn, text) {
+    // Keep the next utterance queued until a canceled turn has released the session.
+    const previous = activeTurn;
+    const run = async () => {
+      if (turn.generation !== generation) return;
+      playback?.abort();
+      const controller = new AbortController();
+      playback = controller;
+      try {
+        const answer = await config.runTurn({ turnId: turn.id, mode: 'voice', text, signal: controller.signal, send });
+        record(turn.id, { sttAudioSeconds: turn.audioSeconds });
+        if (controller.signal.aborted) return;
+        if (answer) await speak(turn, answer, controller);
+        else send({ type: 'speech.ended', id: turn.id });
+      } catch (error) {
+        if (!controller.signal.aborted) send({ type: 'turn.error', turnId: turn.id,
+          message: error.status ? error.message : 'Could not finish this voice turn.' });
+        if (!controller.signal.aborted) send({ type: 'speech.ended', id: turn.id });
+      } finally {
+        if (playback === controller) playback = undefined;
+      }
+    };
+    const result = previous ? previous.then(run) : run();
+    activeTurn = result;
+    void result.finally(() => {
+      if (activeTurn === result) activeTurn = undefined;
+    });
+    return result;
+  }
+
+  async function speak({ id, committedAt }, text, controller) {
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
-    const text = 'Thanks, I heard you. This is the Loopp Support voice check. You can interrupt me by speaking again, or press Stop playback to end this response.';
+    let bytes = 0;
     try {
       const response = await request('https://api.openai.com/v1/audio/speech', {
         method: 'POST',
@@ -107,17 +149,27 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
         signal,
       });
       if (!response.ok || !response.body) throw new Error('Speech request failed');
-      if (signal.aborted) return;
+      signal.throwIfAborted();
+      lastPlayback = id;
       send({ type: 'speech.started', id, text });
       for await (const chunk of response.body) {
-        if (signal.aborted) return;
+        signal.throwIfAborted();
+        if (bytes < 2 && bytes + chunk.byteLength >= 2) {
+          record(id, { firstAudioMs: Math.round(performance.now() - committedAt), playback: 'streaming' });
+        }
+        bytes += chunk.byteLength;
         send({ type: 'speech.chunk', id, audio: Buffer.from(chunk).toString('base64') });
       }
+      signal.throwIfAborted();
+      record(id, { audioSeconds: bytes / 48_000, audioStreamMs: Math.round(performance.now() - committedAt), playback: 'delivered' });
       send({ type: 'speech.ended', id });
     } catch {
-      if (!controller.signal.aborted) send({ type: 'speech.failed', id });
-    } finally {
-      if (playback === controller) playback = undefined;
+      if (!controller.signal.aborted) {
+        record(id, { playback: 'failed', audioSeconds: bytes / 48_000 });
+        send({ type: 'speech.failed', id });
+      } else if (bytes) {
+        record(id, { audioSeconds: bytes / 48_000 });
+      }
     }
   }
 
@@ -142,6 +194,10 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
       return;
     }
     if (event?.type === 'interrupt') interrupt();
+    if (event?.type === 'playback.finished' && event.id === lastPlayback) {
+      record(event.id, { playback: 'finished' });
+      lastPlayback = undefined;
+    }
     if (event?.type !== 'commit' || typeof event.id !== 'string' || event.id.length > 64 || !inputBytes) return;
     if (pendingCommits.length + utterances.size >= 4) {
       fail('Too many voice turns are waiting for transcription.');
@@ -153,7 +209,7 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
       send({ type: 'transcript.failed', id: event.id });
       return;
     }
-    pendingCommits.push({ id: event.id, generation });
+    pendingCommits.push({ id: event.id, generation, committedAt: performance.now(), audioSeconds: inputBytes / 48_000 });
     inputBytes = 0;
     provider.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
   });

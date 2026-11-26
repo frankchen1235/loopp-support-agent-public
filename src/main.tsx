@@ -1,48 +1,78 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { VoiceSession, type VoicePhase } from './voice';
+import { api, chat, type Account, type Message, type Snapshot, type TurnEvent } from './client';
 import './styles.css';
 
-type Account = { id: string; name: string; tier: string; contractStatus: string };
-type Message = { id: string; role: 'You' | 'Loopp Support'; text: string; draft?: boolean; interrupted?: boolean };
-const welcome: Message = {
-  id: 'welcome',
-  role: 'Loopp Support',
-  text: 'Start voice and say a short sentence. Your transcript and the spoken playback will appear here.',
-};
+const welcome = 'Ask about a damaged delivery, a return policy, or the status of a refund.';
 const peaks = [0.25, 0.4, 0.65, 0.42, 0.8, 0.59, 0.95, 0.7, 1, 0.55, 0.78, 0.39, 0.6, 0.3, 0.2];
+const toolNames: Record<string, string> = {
+  verifyAccount: 'Verify account', selectNextStep: 'Identify request', getOrder: 'Find order',
+  searchPolicies: 'Search support policies', issueMockRefund: 'Submit simulated refund',
+  createEscalationTicket: 'Open support ticket', checkRefundCommit: 'Check saved refund',
+};
 
 function App() {
   const voice = useRef<VoiceSession>(null);
+  const chatRequest = useRef<AbortController>(null);
   const conversation = useRef<HTMLDivElement>(null);
+  const seen = useRef(new Set<string>());
+  const epoch = useRef(0);
+  const reload = useRef(0);
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [accountId, setAccountId] = useState('');
+  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [phase, setPhase] = useState<VoicePhase>('Mic off');
   const [level, setLevel] = useState(0);
-  const [messages, setMessages] = useState<Message[]>([welcome]);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState('');
   const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [steps, setSteps] = useState<{ key: string; tool: string; status: string }[]>([]);
+  const [traceId, setTraceId] = useState('');
+
+  function store(next: Snapshot) {
+    setSnapshot(next);
+    setMessages((previous) => {
+      const ids = new Set(next.messages.map((message) => message.turn_id + message.role));
+      return [
+        ...next.messages.map((saved) => ({ ...saved,
+          interrupted: previous.find((old) => old.turn_id === saved.turn_id && old.role === saved.role)?.interrupted })),
+        ...previous.filter((message) => message.draft && !ids.has(message.turn_id + message.role)),
+      ];
+    });
+  }
+
+  async function refresh(version = epoch.current) {
+    const ticket = ++reload.current;
+    try {
+      const next = await api<Snapshot>('/api/session');
+      if (version === epoch.current && ticket === reload.current) store(next);
+    } catch {
+      // The active stream can still deliver the response. Manual retry restores saved state.
+    }
+  }
 
   useEffect(() => {
-    const controller = new AbortController();
+    let active = true;
     async function initialize() {
-      const options = { signal: controller.signal };
       try {
-        const [health, fixtures] = await Promise.all([fetch('/api/health', options), fetch('/api/accounts', options)]);
-        if (!health.ok || !fixtures.ok) throw new Error('Backend unavailable');
-        const healthInfo = await health.json();
-        const items: Account[] = await fixtures.json();
-        setVoiceEnabled(healthInfo.voiceEnabled);
+        const [health, items] = await Promise.all([api<{ voiceEnabled: boolean }>('/api/health'), api<Account[]>('/api/accounts')]);
+        if (!active) return;
+        setVoiceEnabled(health.voiceEnabled);
         setAccounts(items);
-        setAccountId(items[0]?.id ?? '');
+        const next = await api<Snapshot>('/api/session').catch(() =>
+          items.length ? api<Snapshot>('/api/session', { accountId: items[0].id }) : null);
+        if (active && next) store(next);
       } catch {
-        if (!controller.signal.aborted) setNotice('Could not load the support workspace.');
+        if (active) setNotice('Could not load the support workspace. Refresh to try again.');
       }
     }
     void initialize();
     return () => {
-      controller.abort();
+      active = false;
+      chatRequest.current?.abort();
       voice.current?.stop();
     };
   }, []);
@@ -50,46 +80,126 @@ function App() {
   useEffect(() => {
     const list = conversation.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, [messages]);
+  }, [messages, steps]);
+
+  function message(id: string, role: Message['role'], text: string, append = false, partial = false) {
+    setMessages((previous) => {
+      const found = previous.find((item) => item.turn_id === id && item.role === role);
+      if (!found) return [...previous, { turn_id: id, role, text, draft: partial }];
+      return previous.map((item) => item === found
+        ? { ...item, text: append ? item.text + text : text, draft: partial }
+        : item);
+    });
+  }
+
+  function eventReceived(event: TurnEvent, version: number) {
+    if (version !== epoch.current) return;
+    if (event.sequence !== undefined) {
+      const id = event.turnId + ':' + event.sequence;
+      if (seen.current.has(id)) return;
+      seen.current.add(id);
+    }
+    if (event.type === 'answer.delta' && event.text) message(event.turnId, 'assistant', event.text, true);
+    if (event.type === 'turn.completed' || event.type === 'playback.updated') void refresh(version);
+    if (event.type === 'turn.error') setNotice(event.message ?? 'The turn could not finish.');
+    if (event.tool) {
+      const key = event.turnId + ':' + event.step;
+      const step = { key, tool: event.tool, status: event.type.slice(5) };
+      setSteps((previous) => [...previous.filter((item) => item.key !== key), step].sort((a, b) =>
+        Number(a.key.split(':').at(-1)) - Number(b.key.split(':').at(-1))).slice(-12));
+      setTraceId(event.turnId);
+    }
+  }
+
+  async function selectAccount(accountId: string) {
+    if (switching) return;
+    setSwitching(true);
+    setNotice('');
+    epoch.current += 1;
+    chatRequest.current?.abort();
+    voice.current?.stop();
+    setBusy(false);
+    try {
+      const next = await api<Snapshot>('/api/session', { accountId });
+      seen.current.clear();
+      setSteps([]);
+      setTraceId('');
+      setDraft('');
+      setMessages([]);
+      store(next);
+    } catch {
+      setNotice('Could not switch accounts. Try again.');
+    } finally {
+      setSwitching(false);
+    }
+  }
 
   function toggleVoice() {
     if (phase !== 'Mic off') {
       voice.current?.stop();
+      void refresh();
       return;
     }
     setNotice('');
+    const version = epoch.current;
     voice.current = new VoiceSession({
-      phase: setPhase,
-      level: setLevel,
-      error: setNotice,
-      transcript: (id, text, final) => setMessages((previous) => {
-        if (!previous.some((message) => message.id === id)) {
-          return [...previous, { id, role: 'You', text, draft: !final }];
-        }
-        return previous.map((message) => message.id === id
-          ? { ...message, text: final ? text : message.text + text, draft: !final }
-          : message);
-      }),
-      answer: (id, text) => setMessages((previous) => [...previous, { id: 'reply-' + id, role: 'Loopp Support', text }]),
-      interrupted: (id) => setMessages((previous) => previous.map((message) => message.id === 'reply-' + id
-        ? { ...message, interrupted: true }
-        : message)),
+      phase: setPhase, level: setLevel,
+      error: (error) => { if (epoch.current === version) setNotice(error); },
+      transcript: (id, text, final) => {
+        if (epoch.current !== version) return;
+        message(id, 'user', text, !final, true);
+        if (final) setSteps([]);
+      },
+      event: (event) => eventReceived(event, version),
+      interrupted: (id) => setMessages((previous) => previous.map((item) =>
+        item.turn_id === id && item.role === 'assistant' ? { ...item, interrupted: true } : item)),
+      playbackChanged: () => void refresh(version),
     });
     void voice.current.start();
   }
 
-  function sendText(event: FormEvent) {
+  async function sendText(event: FormEvent) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text) return;
+    if (!text || busy || !snapshot || switching) return;
+    const version = epoch.current;
+    const controller = new AbortController();
+    chatRequest.current = controller;
     const id = crypto.randomUUID();
-    setMessages((previous) => [
-      ...previous,
-      { id, role: 'You', text },
-      { id: 'reply-' + id, role: 'Loopp Support', text: 'Message received. This preview is focused on testing live voice.' },
-    ]);
+    setBusy(true);
+    setSteps([]);
+    setNotice('');
     setDraft('');
+    message(id, 'user', text, false, true);
+    try {
+      await chat(id, text, (incoming) => eventReceived(incoming, version), controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted && version === epoch.current) {
+        setMessages((previous) => previous.filter((item) => item.turn_id !== id || !item.draft));
+        setNotice(error instanceof Error ? error.message : 'Chat failed. Try again.');
+      }
+    } finally {
+      if (version === epoch.current) {
+        await refresh(version);
+        setBusy(false);
+      }
+    }
   }
+
+  async function setFault(fault: string) {
+    try {
+      await api('/api/fault', { fault: fault || null });
+      await refresh();
+    } catch {
+      setNotice('Could not set the demo fault. Try again.');
+    }
+  }
+
+  const traces = snapshot?.traces ?? [];
+  const trace = traces.find((item) => item.id === traceId) ?? traces.at(-1);
+  const metrics = trace?.metrics;
+  const display = (value: unknown, suffix = '') => value == null ? 'Unavailable' : String(value) + suffix;
+  const cost = (value: unknown) => typeof value === 'number' ? 'USD ' + value.toFixed(6) : 'Unavailable';
 
   return (
     <main className="workspace">
@@ -97,17 +207,17 @@ function App() {
         <div className="brand"><span aria-hidden="true" className="mark">L</span><h1>Loopp Support</h1></div>
         <div className="account">
           <label htmlFor="account">Demo account</label>
-          <select id="account" value={accountId} disabled={!accounts.length} onChange={(event) => setAccountId(event.target.value)}>
-            {accounts.map((account) => <option key={account.id} value={account.id}>{account.name} · {account.tier}</option>)}
+          <select id="account" value={snapshot?.accountId ?? ''} disabled={!snapshot || switching}
+            onChange={(event) => void selectAccount(event.target.value)}>
+            {accounts.map((account) => <option key={account.id} value={account.id}>
+              {account.name} · {account.tier}{account.contractStatus === 'expired' ? ' expired' : ''}
+            </option>)}
           </select>
         </div>
       </header>
       <section className="panel" aria-label="Support conversation">
         <div className="voice">
-          <div>
-            <h2>Live voice</h2>
-            <p>AI-generated voice</p>
-          </div>
+          <div><h2>Live voice</h2><p>AI-generated voice</p></div>
           <div className="audio">
             <div className="waveform" aria-hidden="true">{peaks.map((peak, index) =>
               <i key={index} style={{ height: 4 + 29 * peak * level }} />
@@ -116,24 +226,74 @@ function App() {
           </div>
           <div className="actions">
             {phase === 'Speaking' && <button className="secondary" onClick={() => voice.current?.stopPlayback()}>Stop playback</button>}
-            <button onClick={toggleVoice} disabled={!voiceEnabled}>{phase === 'Mic off' ? 'Start voice' : 'End voice'}</button>
+            <button onClick={toggleVoice} disabled={!voiceEnabled || !snapshot || switching}>
+              {phase === 'Mic off' ? 'Start voice' : 'End voice'}
+            </button>
           </div>
         </div>
-        {!voiceEnabled && <p className="notice">Live voice becomes available when the server has an OpenAI API key.</p>}
+        {!voiceEnabled && <p className="notice">Live voice requires a configured server key. Chat is available.</p>}
         {notice && <p className="notice" role="alert">{notice}</p>}
         <div className="conversation" ref={conversation} role="log" aria-label="Conversation transcript">
-          {messages.map((message) => <article key={message.id} className={'message ' + (message.role === 'You' ? 'user' : '')}>
-            <span>{message.role}{message.draft ? ' · transcribing' : ''}{message.interrupted ? ' · playback interrupted' : ''}</span>
-            <p>{message.text}</p>
+          <article className="message"><span>Loopp Support</span><p>{welcome}</p></article>
+          {messages.map((item) => <article key={item.turn_id + item.role} className={'message ' + (item.role === 'user' ? 'user' : '')}>
+            <span>{item.role === 'user' ? 'You' : 'Loopp Support'}{item.interrupted ? ' · playback interrupted' : ''}</span>
+            <p>{item.text}</p>
           </article>)}
         </div>
-        <form className="composer" onSubmit={sendText}>
-          <input aria-label="Message" placeholder="Type a message" value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={1000} />
-          <button disabled={!draft.trim()}>Send</button>
+        {!!steps.length && <ul className="steps" aria-label="Current tool steps">{steps.map((step) => <li key={step.key}>
+          {toolNames[step.tool] ?? step.tool} · {step.status}
+        </li>)}</ul>}
+        {snapshot?.quote && <p className="notice">Pending refund · {snapshot.quote.amount}. Confirm in chat or voice.</p>}
+        <form className="composer" onSubmit={(event) => void sendText(event)}>
+          <input aria-label="Message" placeholder="Type a message" value={draft}
+            onChange={(event) => setDraft(event.target.value)} maxLength={1000} />
+          <button disabled={!draft.trim() || !snapshot || busy || switching}>{busy ? 'Sending…' : 'Send'}</button>
         </form>
       </section>
+      <details className="trace">
+        <summary>Turn details</summary>
+        <div className="trace-controls">
+          <label>Inject a fault on the next turn
+            <select disabled={!snapshot || switching || busy} value={snapshot?.fault ?? ''}
+              onChange={(event) => void setFault(event.target.value)}>
+              <option value="">None</option><option value="model.timeout">Model timeout</option>
+              <option value="model.429">Model HTTP 429</option><option value="retrieval.failed">Policy retrieval failure</option>
+              <option value="tool.failed">Order lookup failure</option>
+            </select>
+          </label>
+          {!!traces.length && <label>Turn
+            <select value={trace?.id ?? ''} onChange={(event) => setTraceId(event.target.value)}>
+              {traces.map((item, index) => <option key={item.id} value={item.id}>Turn {index + 1} · {item.mode}</option>)}
+            </select>
+          </label>}
+        </div>
+        {trace && <>
+          <dl className="metrics">
+            <div><dt>Turn ID</dt><dd>{trace.id}</dd></div>
+            <div><dt>Outcome</dt><dd>{trace.outcome}</dd></div>
+            <div><dt>Prompt version</dt><dd>{display(metrics?.promptVersion)}</dd></div>
+            <div><dt>Decision</dt><dd>{display(metrics?.decision)}</dd></div>
+            <div><dt>Input summary</dt><dd>{JSON.stringify(metrics?.input ?? null)}</dd></div>
+            <div><dt>First event</dt><dd>{display(metrics?.firstEventMs, ' ms')}</dd></div>
+            <div><dt>First answer</dt><dd>{display(metrics?.firstAnswerMs, ' ms')}</dd></div>
+            <div><dt>Turn duration</dt><dd>{display(metrics?.elapsedMs, ' ms')}</dd></div>
+            <div><dt>First audio</dt><dd>{display(metrics?.firstAudioMs, ' ms')}</dd></div>
+            <div><dt>Playback</dt><dd>{display(metrics?.playback)}</dd></div>
+            <div><dt>Provider tokens</dt><dd>{display(metrics?.modelTokens)}</dd></div>
+            <div><dt>Delivered PCM</dt><dd>{display(metrics?.audioSeconds, ' s')}</dd></div>
+            <div><dt>Text estimate</dt><dd>{cost(metrics?.estimatedCost)}</dd></div>
+            {trace.mode === 'voice' && <>
+              <div><dt>Transcription estimate</dt><dd>{cost(metrics?.sttEstimatedCost)}</dd></div>
+              <div><dt>Speech estimate</dt><dd>{cost(metrics?.ttsEstimatedCost)}</dd></div>
+            </>}
+          </dl>
+          <ol>{trace.tools.map((tool) => <li key={tool.step}>
+            {toolNames[tool.tool] ?? tool.tool} · {tool.status} · {display(tool.elapsedMs, ' ms')}
+            {tool.detail && <details><summary>Tool result</summary><pre>{JSON.stringify(tool.detail, null, 2)}</pre></details>}
+          </li>)}</ol>
+        </>}
+      </details>
     </main>
   );
 }
-
 createRoot(document.getElementById('root')!).render(<App />);

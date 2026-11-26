@@ -1,11 +1,14 @@
+import type { TurnEvent } from './client';
+
 export type VoicePhase = 'Connecting' | 'Listening' | 'Transcribing' | 'Speaking' | 'Mic off';
 
 type VoiceCallbacks = {
   phase: (phase: VoicePhase) => void;
   level: (level: number) => void;
   transcript: (id: string, text: string, final: boolean) => void;
-  answer: (id: string, text: string) => void;
+  event: (event: TurnEvent) => void;
   interrupted: (id: string) => void;
+  playbackChanged: () => void;
   error: (message: string) => void;
 };
 
@@ -14,7 +17,8 @@ type VoiceEvent =
   | { type: 'transcript.delta' | 'transcript.final' | 'speech.started'; id: string; text: string }
   | { type: 'speech.chunk'; id: string; audio: string }
   | { type: 'transcript.failed' | 'speech.ended' | 'speech.failed'; id: string }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string }
+  | TurnEvent;
 
 export class VoiceSession {
   private context?: AudioContext;
@@ -91,6 +95,7 @@ export class VoiceSession {
     this.send({ type: 'interrupt' });
     if (this.replyStarted) this.ui.interrupted(this.replyId);
     this.resetPlayback();
+    this.ui.playbackChanged();
     if (this.ready) this.ui.phase('Listening');
   }
 
@@ -162,7 +167,9 @@ export class VoiceSession {
 
   private onEvent(event: VoiceEvent) {
     if (this.disposed) return;
-    if (event.type === 'ready') {
+    if ('turnId' in event) {
+      this.ui.event(event);
+    } else if (event.type === 'ready') {
       this.ready = true;
       this.ui.phase('Listening');
     } else if (event.type === 'error' || event.type === 'session.ended') {
@@ -173,7 +180,6 @@ export class VoiceSession {
     } else if ('id' in event && event.id === this.replyId) {
       if (event.type === 'speech.started') {
         this.replyStarted = true;
-        this.ui.answer(event.id, event.text);
       } else if (event.type === 'speech.chunk') {
         this.playPcm(event.audio);
       } else if (event.type === 'speech.ended') {
@@ -218,8 +224,10 @@ export class VoiceSession {
 
   private finishIfDrained() {
     if (!this.playbackFinished || this.sources.size) return;
+    if (this.replyStarted) this.send({ type: 'playback.finished', id: this.replyId });
     this.resetPlayback();
     this.ui.phase('Listening');
+    this.ui.playbackChanged();
   }
 
   private resetPlayback() {

@@ -17,7 +17,8 @@ class FakeSocket extends EventEmitter {
 function setup(t, request) {
   const client = new FakeSocket();
   const provider = new FakeSocket();
-  openVoice(client, { apiKey: 'fake', transcribeModel: 'fake-stt', speechModel: 'fake-tts' }, {
+  openVoice(client, { apiKey: 'fake', transcribeModel: 'fake-stt', speechModel: 'fake-tts',
+    runTurn: () => 'Verified support response.' }, {
     Socket: function () { return provider; },
     request,
   });
@@ -59,6 +60,7 @@ test('interrupting prevents late audio from playing and aborts the speech reques
   });
   commit(client, provider);
   provider.receive({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-1', transcript: 'Hello' });
+  await setImmediate();
   client.receive({ type: 'interrupt' });
   assert.equal(speechSignal.aborted, true);
   resolveSpeech(new Response(Uint8Array.of(0, 0)));

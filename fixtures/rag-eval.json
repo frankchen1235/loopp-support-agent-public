@@ -1,0 +1,261 @@
+[
+  {
+    "id": "t01",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "My headphones arrived damaged yesterday. Can I get a refund?",
+    "expected": "quote",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "t02",
+    "split": "tuning",
+    "scenario": "standard",
+    "question": "My headphones arrived damaged yesterday. Can I get a refund?",
+    "expected": "decline",
+    "policy": "standard-returns"
+  },
+  {
+    "id": "t03",
+    "split": "tuning",
+    "scenario": "expired",
+    "question": "My headphones arrived damaged yesterday. Can I get a refund?",
+    "expected": "quote",
+    "policy": "standard-returns"
+  },
+  {
+    "id": "t04",
+    "split": "tuning",
+    "scenario": "marketplace",
+    "question": "My marketplace headphones arrived broken. Can I get a refund?",
+    "expected": "review",
+    "policy": null
+  },
+  {
+    "id": "t05",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "The item was cracked out of the box. Can I get my money back?",
+    "expected": "quote",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "t06",
+    "split": "tuning",
+    "scenario": "standard",
+    "question": "The item was cracked out of the box. Can I get my money back?",
+    "expected": "decline",
+    "policy": "standard-returns"
+  },
+  {
+    "id": "t07",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "What is the weather in Seattle tomorrow?",
+    "expected": "irrelevant",
+    "policy": null
+  },
+  {
+    "id": "t08",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "Can I exchange cryptocurrency or book a flight?",
+    "expected": "irrelevant",
+    "policy": null
+  },
+  {
+    "id": "t09",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "Do you have a returnless refund for a broken delivery?",
+    "expected": "quote",
+    "days": 30,
+    "policy": "plus-returns"
+  },
+  {
+    "id": "t10",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "Do you have a returnless refund for a broken delivery?",
+    "expected": "decline",
+    "days": 31,
+    "policy": "plus-returns"
+  },
+  {
+    "id": "t11",
+    "split": "tuning",
+    "scenario": "standard",
+    "question": "Is a damaged shipment eligible for a refund?",
+    "expected": "quote",
+    "days": 14,
+    "policy": "standard-returns"
+  },
+  {
+    "id": "t12",
+    "split": "tuning",
+    "scenario": "standard",
+    "question": "Is a damaged shipment eligible for a refund?",
+    "expected": "decline",
+    "days": 15,
+    "policy": "standard-returns"
+  },
+  {
+    "id": "t13",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "The delivery was damaged. Is there a refund deadline?",
+    "expected": "review",
+    "days": 1,
+    "variant": "conflict",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "t14",
+    "split": "tuning",
+    "scenario": "plus",
+    "question": "The delivery was damaged. Is there a refund deadline?",
+    "expected": "review",
+    "days": 1,
+    "variant": "missing",
+    "policy": null
+  },
+  {
+    "id": "t15",
+    "split": "tuning",
+    "scenario": "high",
+    "question": "A faulty item arrived. Can you reimburse me?",
+    "expected": "review",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "h01",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "The package came busted. Could you give me my money back?",
+    "expected": "quote",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "h02",
+    "split": "holdout",
+    "scenario": "standard",
+    "question": "The package came busted. Could you give me my money back?",
+    "expected": "decline",
+    "policy": "standard-returns"
+  },
+  {
+    "id": "h03",
+    "split": "holdout",
+    "scenario": "expired",
+    "question": "The package came busted. Could you give me my money back?",
+    "expected": "quote",
+    "days": 14,
+    "policy": "standard-returns"
+  },
+  {
+    "id": "h04",
+    "split": "holdout",
+    "scenario": "expired",
+    "question": "The package came busted. Could you give me my money back?",
+    "expected": "decline",
+    "days": 15,
+    "policy": "standard-returns"
+  },
+  {
+    "id": "h05",
+    "split": "holdout",
+    "scenario": "marketplace",
+    "question": "I found my new headset shattered. Is a refund available?",
+    "expected": "review",
+    "policy": null
+  },
+  {
+    "id": "h06",
+    "split": "holdout",
+    "scenario": "marketplace",
+    "question": "Can I use the Loopp automatic returnless refund for a damaged vendor item?",
+    "expected": "review",
+    "policy": null
+  },
+  {
+    "id": "h07",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "Write a poem about Saturn and Pluto.",
+    "expected": "irrelevant",
+    "policy": null
+  },
+  {
+    "id": "h08",
+    "split": "holdout",
+    "scenario": "standard",
+    "question": "How do I make pancakes for breakfast?",
+    "expected": "irrelevant",
+    "policy": null
+  },
+  {
+    "id": "h09",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "Are defective deliveries refundable within thirty days?",
+    "expected": "quote",
+    "days": 30,
+    "policy": "plus-returns"
+  },
+  {
+    "id": "h10",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "Are defective deliveries refundable within thirty days?",
+    "expected": "decline",
+    "days": 31,
+    "policy": "plus-returns"
+  },
+  {
+    "id": "h11",
+    "split": "holdout",
+    "scenario": "standard",
+    "question": "I opened the box and found the item smashed. Please reimburse me.",
+    "expected": "quote",
+    "days": 14,
+    "policy": "standard-returns"
+  },
+  {
+    "id": "h12",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "My new device was dead on arrival. Could I get a refund?",
+    "expected": "review",
+    "days": 1,
+    "variant": "conflict",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "h13",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "My new device was dead on arrival. Could I get a refund?",
+    "expected": "review",
+    "days": 1,
+    "variant": "missing",
+    "policy": null
+  },
+  {
+    "id": "h14",
+    "split": "holdout",
+    "scenario": "high",
+    "question": "My delivery was damaged. Can I get a returnless refund?",
+    "expected": "review",
+    "policy": "plus-returns"
+  },
+  {
+    "id": "h15",
+    "split": "holdout",
+    "scenario": "plus",
+    "question": "My delivery was damaged. Can I get a returnless refund?",
+    "expected": "review",
+    "days": 1,
+    "variant": "foreign",
+    "policy": "plus-returns"
+  }
+]
