@@ -77,11 +77,11 @@ The check verifies the HTTPS session cookie, SSE events, citations, confirmed re
 
 The local deployment check passed against PostgreSQL 17.12 with pgvector 0.8.7. Startup applied three migrations and loaded eight policy chunks. Repeating ingestion re-embedded zero chunks. Chrome verified the text flows and fault recovery, and the database contained one refund after confirmation, repetition and reload.
 
-The [hosted demo](https://loopp-support-agent.onrender.com) passed the Day 1 HTTPS smoke check and the full Chrome deployment check using Render PostgreSQL. The first full startup ran before the Blueprint populated `DATABASE_URL` and safely failed. Once the database binding synced, the release passed readiness, secure session cookies, SSE, cited decisions, idempotent refunds, escalation and fault recovery. Real microphone and provider voice acceptance is pending the service key.
+The [hosted demo](https://loopp-support-agent.onrender.com) passed the Day 1 HTTPS smoke check and the full Chrome deployment check using Render PostgreSQL. The first full startup ran before the Blueprint populated `DATABASE_URL` and safely failed. Once the database binding synced, the release passed readiness, secure session cookies, SSE, cited decisions, idempotent refunds, escalation and fault recovery.
+
+After configuring the service key, the hosted WSS connection and OpenAI realtime transcription handshake passed. A hosted Chrome check with synthesized input received 5.15 seconds of OpenAI speech and recorded completed browser playback. Using a physical microphone, the project owner confirmed Avery's USD 29.00 simulated refund, observed the playback interruption in the interface, and retrieved the same refund reference in a follow-up.
 
 Local automated tests cover repeated ingestion, policy and price boundaries, session isolation, explicit confirmation, duplicate requests, failures and retries, and the chat-to-voice receipt flow through simulated STT and TTS. The Chromium check uses an installed Google Chrome (or `CHROME_PATH`), synthesized microphone input, and mocked provider responses. It covers permission-denial recovery, chat quotation, spoken confirmation, playback interruption, receipt lookup after reload, marketplace review and fault recovery.
-
-Real OpenAI transcription and speech, a physical microphone, Render PostgreSQL and deployed HTTPS require separate acceptance. In the deployed session, verify page load, SSE, microphone permission and reconnection, voice interruption, persistent receipts, marketplace review and the failure trace.
 
 ### Loom outline
 
