@@ -1,17 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { one, today } from './data.mjs';
-import { concepts, searchPolicies, damageEligibility } from './policies.mjs';
-import { getOrderNumber, isConfirmation, isDamageClaim, promptVersion } from './model.mjs';
+import { citationText, concepts, damageEligibility } from './policies.mjs';
+import { promptVersion } from './model.mjs';
+import { createRefundReview, specialistProviders } from './orchestration.mjs';
+import { amount, createRefundAgent } from './refund.mjs';
+import { answerPolicyQuestion } from './policy-faq.mjs';
+import { routeRequest, understandRequest } from './routing.mjs';
+import { createTurnRuntime, faults } from './runtime.mjs';
 
-const limit = 12;
-const quoteMinutes = 10;
 const sessionHours = 24;
-export const faults = ['model.timeout', 'model.429', 'retrieval.failed', 'tool.failed'];
+export { faults };
 const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 export const isId = (value) => typeof value === 'string' && uuid.test(value);
 const reference = (prefix) => prefix + '-' + randomUUID().slice(0, 12).replace('-', '').toUpperCase();
-const amount = (cents, currency) => currency + ' ' + Math.floor(cents / 100) + '.' + String(cents % 100).padStart(2, '0');
-const citationText = (items) => [...new Set(items.map((p) => p.title + ' (' + p.id + ', ' + p.version + ', ' + p.section + ')'))].join('; ');
 const redact = (input) => ({ characters: input.length, topic: Object.keys(concepts).filter((key) => concepts[key].test(input)) });
 const ageSql = "created_at >= now() - interval '" + sessionHours + " hours'";
 const rate = (value) => typeof value === 'string' && value.trim() && Number.isFinite(Number(value)) && Number(value) >= 0
@@ -30,7 +31,10 @@ function contextAccount(account, date) {
     effectiveTier: contractStatus === 'active' ? 'Plus' : 'Standard' };
 }
 
-export function createAgent(db, { embedding, model, date = today, now = Date.now, env = process.env }) {
+export function createAgent(db, { embedding, model, date = today, now = Date.now, env = process.env,
+  specialists = specialistProviders(env) }) {
+  const { reviewDamage } = createRefundReview({ specialists });
+  const refund = createRefundAgent({ db, embedding, reviewDamage, issueMockRefund, date, now });
   const running = new Set();
   const activeSession = async (id) => isId(id) && one(db, 'SELECT * FROM sessions WHERE id=$1 AND ' + ageSql, [id]);
   const inputRate = rate(env.LOOPP_TEXT_INPUT_USD_PER_MILLION);
@@ -128,13 +132,10 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
     const started = performance.now();
     const signal = AbortSignal.any([AbortSignal.timeout(30_000), ...(upstream ? [upstream] : [])]);
     let sequence = 0;
-    let step = 0;
     let firstEventMs = null;
     let firstAnswerMs = null;
     let modelUsage = null;
     let modelTokens = null;
-    let fault;
-    let failedStep;
     let decision;
     let outcome = 'completed';
     let answer = '';
@@ -148,46 +149,12 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       if (type === 'answer.delta') firstAnswerMs ??= elapsed();
       send({ type, turnId, sequence: ++sequence, ...data });
     };
-    async function tool(name, operation, summarize = () => null) {
-      signal.throwIfAborted();
-      if (++step > limit) throw new Error('Tool step limit exceeded');
-      const current = step;
-      const start = elapsed();
-      await db.query('INSERT INTO tool_runs VALUES ($1,$2,$3,$4,$5,NULL,NULL)', [id, turnId, current, name, 'running']);
-      emit('tool.started', { tool: name, step: current });
-      let result;
-      try {
-        signal.throwIfAborted();
-        const matchingFault = (name === 'getOrder' && fault === 'tool.failed') ||
-          (name === 'searchPolicies' && fault === 'retrieval.failed') || (name === 'selectNextStep' && fault?.startsWith('model.'));
-        if (matchingFault) {
-          const injected = fault;
-          fault = null;
-          throw new Error('Demo fault: ' + injected);
-        }
-        result = await operation();
-        const detail = summarize(result);
-        await db.query('UPDATE tool_runs SET status=$4,detail=$5,elapsed_ms=$6 WHERE session_id=$1 AND turn_id=$2 AND step=$3',
-          [id, turnId, current, 'completed', JSON.stringify(detail), elapsed() - start]);
-        emit('tool.completed', { tool: name, step: current, detail });
-      } catch (error) {
-        failedStep = name;
-        const message = error.message?.startsWith('Demo fault:') ? error.message : signal.aborted ? 'Turn interrupted or timed out.' :
-          error.name === 'TimeoutError' || error.name === 'AbortError' ? 'Operation timed out.' :
-          /^(Text|Embedding) provider HTTP (429|5\d\d)$/.test(error.message) ? error.message : 'Operation unavailable.';
-        await db.query('UPDATE tool_runs SET status=$4,detail=$5,elapsed_ms=$6 WHERE session_id=$1 AND turn_id=$2 AND step=$3',
-          [id, turnId, current, 'failed', JSON.stringify({ message }), elapsed() - start]);
-        emit('tool.failed', { tool: name, step: current, message });
-        throw error;
-      }
-      return result;
-    }
-    async function retry(name, operation, summarize) {
-      try {
-        return await tool(name, operation, summarize);
-      } catch (error) {
-        if (signal.aborted) throw error;
-        return tool(name, operation, summarize);
+    const runtime = createTurnRuntime({ db, sessionId: id, turnId, signal, emit, elapsed });
+    const { run: tool, retry } = runtime;
+    function recordUsage({ tokens, usage }) {
+      if (Number.isInteger(tokens)) modelTokens = (modelTokens ?? 0) + tokens;
+      if (Number.isInteger(usage?.input) && Number.isInteger(usage?.output)) {
+        modelUsage = { input: (modelUsage?.input ?? 0) + usage.input, output: (modelUsage?.output ?? 0) + usage.output };
       }
     }
     async function escalate(reason, line, citations = []) {
@@ -195,7 +162,7 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       const ticket = await tool('createEscalationTicket', async () => {
         signal.throwIfAborted();
         return one(db, 'INSERT INTO tickets VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING reference',
-          [reference('CASE'), id, turnId, line?.id ?? null, reason, JSON.stringify(citations), failedStep ?? null]);
+          [reference('CASE'), id, turnId, line?.id ?? null, reason, JSON.stringify(citations), runtime.failedStep ?? null]);
       });
       const source = citationText(citations);
       const ticketReason = {
@@ -205,6 +172,8 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
         'low-confidence': 'I couldn’t verify enough policy evidence for an automatic refund.',
         'outside-auto-refund-limit': 'The item exceeds the automatic refund limit or uses a different currency.',
         'return-needs-review': 'This return requires review under the applicable terms.',
+        'review-needs-human': 'I couldn’t verify the proposed refund.',
+        'specialist-unavailable': 'The refund review couldn’t finish.',
       }[reason] ?? 'This request needs a human review.';
       return ticketReason + ' I opened support ticket ' + ticket.reference + '.' + (source ? ' Policy: ' + source + '.' : '');
     }
@@ -215,120 +184,21 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
         if (!row) throw new Error('Account unavailable');
         return contextAccount(row, date());
       }, ({ tier, contractStatus, effectiveTier }) => ({ tier, contractStatus, effectiveTier }));
-      const choice = await retry('selectNextStep', () => model(text, session.last_intent, signal),
-        ({ intent, tokens }) => ({ intent, tokens: tokens ?? null }));
-      modelTokens = choice.tokens ?? null;
-      modelUsage = choice.usage ?? null;
-      empathetic = choice.style === 'empathetic';
-      const intent = choice.intent;
-      if (intent === 'clarify') return 'I can help with a damaged delivery, the return policy, or a refund reference. What happened?';
-      if (intent === 'cancel') {
-        await db.query('UPDATE sessions SET pending_quote=NULL WHERE id=$1', [id]);
-        return 'I cleared the pending refund quote. If you already confirmed a refund, you can still look up its reference.';
-      }
-      if (intent === 'human') return escalate('customer-requested', null);
-      const pending = session.pending_quote;
-      const orderNumber = getOrderNumber(text);
-      const claim = isDamageClaim(text) ? text : orderNumber && session.last_intent === 'damage' ? session.claim_text : null;
-      if (intent === 'damage' && !claim) return 'Did the item arrive damaged? Tell me what happened and which order it was.';
-      if (intent === 'confirm' && (!isConfirmation(text) || !pending && !session.active_line)) {
-        return 'I don’t have a refund quote to confirm. Tell me which item arrived damaged.';
-      }
-      const found = await retry('getOrder', async () => {
-        const { rows } = await db.query('SELECT *,delivered_on::text AS delivered_on FROM order_lines WHERE owner_id=$1 ORDER BY id', [account.id]);
-        if (intent === 'confirm') return { matches: rows.filter((row) => row.id === (pending?.lineId ?? session.active_line)) };
-        const products = rows.filter((row) => text.toLowerCase().includes(row.product_type.toLowerCase()));
-        if (orderNumber) return { matches: rows.filter((row) => row.order_id === orderNumber &&
-          (!products.length || products.some((product) => product.id === row.id))) };
-        if (products.length) return { matches: products };
-        if (session.active_line) return { matches: rows.filter((row) => row.id === session.active_line) };
-        if (intent === 'status') {
-          const { rows: completed } = await db.query('SELECT line_id FROM refunds WHERE session_id=$1', [id]);
-          const matches = rows.filter((row) => row.refund_reference || completed.some((refund) => refund.line_id === row.id));
-          if (matches.length) return { matches };
-        }
-        return { matches: rows };
-      }, ({ matches }) => ({ matches: matches.length === 1 ? 'one' : matches.length ? 'multiple' : 'none' }));
-      const order = found.matches.length === 1 ? found.matches[0] : null;
-      if (!order && orderNumber && found.matches.length === 0) {
-        await db.query('UPDATE sessions SET pending_quote=NULL,active_line=NULL,last_intent=$2,claim_text=NULL WHERE id=$1', [id, intent]);
-        return 'I couldn’t verify that order for this demo account. Check the order number or select the correct account.';
-      }
-      if (!order && intent !== 'policy') {
-        await db.query('UPDATE sessions SET last_intent=$2,pending_quote=NULL,active_line=NULL,claim_text=$3 WHERE id=$1', [id, intent, claim]);
-        return 'Which item or order number should I look up?';
-      }
-      if (order) {
-        await db.query('UPDATE sessions SET active_line=$2,last_intent=$3,claim_text=NULL,' +
-          'pending_quote=CASE WHEN active_line IS DISTINCT FROM $2 OR $3 = $4 THEN NULL ELSE pending_quote END WHERE id=$1',
-        [id, order.id, intent, 'damage']);
-        const previous = await one(db, 'SELECT reference FROM refunds WHERE session_id=$1 AND line_id=$2', [id, order.id]);
-        const receipt = previous?.reference ?? order.refund_reference;
-        if (receipt && ['status', 'confirm', 'damage', 'return'].includes(intent)) {
-          decision = 'existing-refund';
-          return 'The simulated refund for ' + order.product_name + ' (' + amount(order.paid_cents, order.currency) +
-            ') is complete. Refund reference: ' + receipt + '.';
-        }
-      }
-      if (intent === 'status') return 'There’s no completed refund recorded for ' + order.product_name + '.';
-      if (intent === 'confirm' && (!pending || pending.expiresAt <= now())) {
-        return 'The quote is missing or has expired. Ask for a new refund quote before confirming.';
-      }
-      const purpose = ['confirm', 'damage'].includes(intent) ? 'damage' : 'information';
-      const policyTopics = intent === 'policy' && order?.seller_type === 'marketplace' ? ['marketplace'] :
-        intent === 'policy' && (concepts.damage.test(text) || concepts.deadline.test(text) || /\breturns?\b/i.test(text))
-          ? ['damage-window'] : [];
-      let query = intent === 'confirm' ? pending.query : intent === 'damage' ? claim : text;
-      if (policyTopics.includes('marketplace')) query += ' marketplace seller terms and returns';
-      if (policyTopics.includes('damage-window') && !concepts.damage.test(text)) query += ' damaged delivery reporting window days';
-      const result = await retry('searchPolicies', () => searchPolicies(db, embedding, {
-        query, tier: account.effectiveTier, sellerType: order?.seller_type ?? 'direct',
-        sellerId: order?.seller_id ?? 'loopp', purpose,
-      }, signal), ({ decision, candidates, evidence }) => ({ decision, candidates, evidence }));
-      decision = result.decision;
-      if (intent === 'policy') {
-        const relevant = result.candidates.filter((policy) => policy.score >= embedding.threshold);
-        const matching = policyTopics.length ? relevant.filter((policy) => policyTopics.includes(policy.topic)) : relevant;
-        if (!matching.length) return 'I couldn’t find an applicable policy. Tell me what happened and include the item or order number.';
-        const distinct = new Set(matching.map((policy) => policy.id + '/' + policy.version));
-        if (policyTopics.length && distinct.size > 1) return escalate('conflict', order, matching);
-        const policy = matching[0];
-        return policy.text.replace(/^.*?\n\n/s, '').replace(/\*\*/g, '') + '\n\nPolicy: ' + citationText([policy]) + '.';
-      }
-      const context = [...result.evidence, ...result.candidates.filter((p) => p.topic === 'marketplace' && p.score >= embedding.threshold)];
-      if (intent === 'return') return escalate('return-needs-review', order, context);
-      const eligibility = damageEligibility(result, order, date());
-      if (eligibility.decision === 'review') return escalate(eligibility.reason, order, context);
-      if (eligibility.decision === 'decline') {
-        decision = 'declined';
-        return 'The damage report is outside the ' + eligibility.days + '-calendar-day window for ' + account.effectiveTier +
-          ' orders. Policy: ' + citationText(result.evidence.slice(0, 1)) + '.';
-      }
-      if (intent === 'confirm') {
-        let refund;
-        try {
-          refund = await tool('issueMockRefund', () => issueMockRefund(id, account, order, pending, result.evidence, signal),
-            (saved) => ({ committed: Boolean(saved) }));
-        } catch (error) {
-          if (signal.aborted) throw error;
-          refund = await tool('checkRefundCommit', () => one(db, 'SELECT * FROM refunds WHERE session_id=$1 AND line_id=$2',
-            [id, order.id]), (saved) => ({ committed: Boolean(saved) }));
-          if (!refund) throw error;
-        }
-        if (!refund) return 'The quote or applicable terms have changed. Ask for a new refund quote before confirming.';
-        decision = 'refund-committed';
-        return 'Your simulated refund of ' + amount(refund.paid_cents, refund.currency) + ' for ' + order.product_name +
-          ' is complete. Refund reference: ' + refund.reference + '.';
-      }
-      signal.throwIfAborted();
-      await db.query('UPDATE sessions SET pending_quote=$2 WHERE id=$1', [id, JSON.stringify({
-        id: randomUUID(), sessionId: id, lineId: order.id, paidCents: order.paid_cents, currency: order.currency,
-        expiresAt: now() + quoteMinutes * 60_000, query,
-        versions: result.evidence.map((p) => [p.id, p.version, p.policyHash].join('/')).sort().join('|'),
-      })]);
-      decision = 'quoted';
-      return 'I can offer a simulated refund of ' + amount(order.paid_cents, order.currency) + ' for your ' + order.product_name +
-        '. Please confirm to submit it.\n\nPolicy: ' + citationText(result.evidence) + '.';
+      const request = await retry('selectNextStep', () => understandRequest(text, session, model, signal),
+        ({ intent, clarity, model, tokens, context, orderReferences }) =>
+          ({ intent, clarity, model, tokens: tokens ?? null, context, orderReferenceCount: orderReferences.length }), 'reasoning');
+      recordUsage(request);
+      empathetic = request.style === 'empathetic';
+      const setDecision = (value) => { decision = value; };
+      const orderNumber = request.orderReferences[0];
+      return routeRequest({ request, tool, escalate, handlers: {
+        refund: (intent) => refund({
+          session, account, text, intent, orderNumbers: request.orderReferences, signal, runtime, recordUsage, escalate, setDecision,
+        }),
+        faq: () => request.orderReferences.length > 1
+          ? 'Please choose one order number so I can look up the right policy.'
+          : answerPolicyQuestion({ db, embedding, session, account, orderNumber, text, signal, runtime, escalate, setDecision }),
+      } });
     }
 
     try {
@@ -354,7 +224,7 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       opened = true;
       if (session.fault) {
         const consumed = await one(db, 'UPDATE sessions SET fault=NULL WHERE id=$1 AND fault=$2 RETURNING id', [id, session.fault]);
-        if (consumed) fault = session.fault;
+        if (consumed) runtime.injectFault(session.fault);
       }
       answer = await execute(session);
       if (empathetic && decision === 'quoted') answer = 'I’m sorry your item arrived damaged. ' + answer;

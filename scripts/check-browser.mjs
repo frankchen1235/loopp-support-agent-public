@@ -21,11 +21,13 @@ const agent = createAgent(db, { embedding, date: () => base, model: textProvider
 let turns = 0;
 let audio = 0;
 let interruptions = 0;
+let connections = 0;
 class MockTranscription extends EventEmitter {
   readyState = 1;
   bufferedAmount = 0;
   constructor() {
     super();
+    connections++;
     setImmediate(() => this.emit('open'));
   }
   send(raw) {
@@ -44,6 +46,7 @@ class MockTranscription extends EventEmitter {
 }
 const server = supportServer(agent, { env: {}, allowVoiceWithoutKey: true, voiceOptions: {
   Socket: MockTranscription,
+  renewAfterAudioBytes: 10_000,
   request: async (_url, { signal }) => {
     signal.addEventListener('abort', () => interruptions++, { once: true });
     return new Response(new ReadableStream({
@@ -74,8 +77,10 @@ try {
   page.setDefaultTimeout(10000);
   await page.addInitScript(() => {
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
-      value: async () => {
+      value: async ({ audio }) => {
         if (window.denyMicrophone) throw new DOMException('Permission denied', 'NotAllowedError');
+        window.microphoneStarts = (window.microphoneStarts || 0) + 1;
+        window.requestedMicrophone = audio.deviceId?.exact ?? '';
         const context = new AudioContext();
         await context.resume();
         const destination = context.createMediaStreamDestination();
@@ -84,12 +89,18 @@ try {
         gain.gain.value = 0;
         oscillator.connect(gain).connect(destination);
         oscillator.start();
-        window.injectSpeech = () => {
-          gain.gain.value = 0.25;
+        window.injectSpeech = (volume = 0.25) => {
+          gain.gain.value = volume;
           setTimeout(() => { gain.gain.value = 0; }, 350);
         };
         return destination.stream;
       },
+    });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      value: async () => [
+        { kind: 'audioinput', deviceId: 'built-in', label: 'Built-in microphone' },
+        { kind: 'audioinput', deviceId: 'headset', label: 'Headset microphone' },
+      ],
     });
   });
   await page.goto('http://127.0.0.1:' + server.address().port);
@@ -98,7 +109,10 @@ try {
     await input.fill(text);
     await page.getByRole('button', { name: 'Send', exact: true }).click();
   };
-  await send(damage);
+  await send('My headphones arrived damaged. Can I get a refund?');
+  await page.getByText(/I found several matching orders/).filter({ hasText: /ORD-1001.*ORD-1007/s }).waitFor();
+  assert.equal(await page.getByText(/Pending refund/).count(), 0);
+  await send('ORD-1001');
   await page.getByText('Pending refund · USD 29.00. Confirm in chat or voice.').waitFor();
   const voiceButton = page.getByRole('button', { name: 'Start voice' });
   await page.evaluate(() => { window.denyMicrophone = true; });
@@ -107,32 +121,45 @@ try {
   await page.evaluate(() => { window.denyMicrophone = false; });
   await voiceButton.click();
   await page.getByText('Listening', { exact: true }).waitFor();
-  await page.evaluate(() => window.injectSpeech());
+  await page.getByLabel('Microphone', { exact: true }).selectOption('headset');
+  await page.waitForFunction(() => window.requestedMicrophone === 'headset');
+  await page.getByText('Listening', { exact: true }).waitFor();
+  await page.evaluate(() => window.injectSpeech(0.01));
+  await page.getByText('Hearing you', { exact: true }).waitFor();
   await page.getByText('Test transcript', { exact: true }).waitFor();
   await page.getByText('Speaking', { exact: true }).waitFor();
   const confirmation = page.getByText(/Your simulated refund of USD 29.00/);
   const receipt = (await confirmation.textContent()).match(/RF-[A-Z0-9]+/)[0];
+  const renewed = page.waitForEvent('websocket', (socket) => socket.url().endsWith('/voice'));
   await page.evaluate(() => window.injectSpeech());
   await page.getByText('Loopp Support · playback interrupted').waitFor();
   await page.getByText(lookup, { exact: true }).waitFor();
   await page.getByText(new RegExp('Refund reference: ' + receipt)).nth(1).waitFor();
   assert.ok(audio > 10000 && turns === 2 && interruptions >= 1);
+  await renewed;
+  await page.getByText('Listening', { exact: true }).waitFor();
+  assert.equal(connections, 3);
+  assert.equal(await page.evaluate(() => window.microphoneStarts), 2);
+  await page.evaluate(() => window.injectSpeech());
+  await page.getByText(new RegExp('Refund reference: ' + receipt)).nth(2).waitFor();
   await page.getByRole('button', { name: 'End voice' }).click();
   await page.reload();
-  await page.getByText(new RegExp('Refund reference: ' + receipt)).nth(1).waitFor();
-  await send('What is the refund reference?');
   await page.getByText(new RegExp('Refund reference: ' + receipt)).nth(2).waitFor();
+  await send('What is the refund reference?');
+  await page.getByText(new RegExp('Refund reference: ' + receipt)).nth(3).waitFor();
   await page.getByLabel('Demo account').selectOption('demo-marketplace');
   await page.getByText(new RegExp(receipt)).first().waitFor({ state: 'detached' });
   await send(damage);
   await page.getByText(/support ticket CASE-/).waitFor();
   await page.getByText('Turn details', { exact: true }).click();
+  await page.getByText('Request policy recheck', { exact: false }).waitFor();
+  assert.equal(await page.getByText('Targeted policy recheck', { exact: false }).count(), 1);
   await page.getByLabel('Inject a fault on the next turn').selectOption('tool.failed');
   await send(damage);
   const failed = page.getByText(/Find order · failed/).last();
   await failed.waitFor();
   assert.deepEqual(errors, []);
-  console.log('Chromium synthetic flow passed: chat quote, microphone denial recovery, PCM, voice confirmation, interruption, receipt lookup/reload, marketplace ticket, tool recovery.');
+  console.log('Chromium synthetic flow passed: order selection, quiet voice confirmation, microphone selection, interruption, automatic renewal on the same microphone and session, receipt recovery, marketplace ticket and tool recovery.');
 } catch (error) {
   console.error({ audio, turns, interruptions });
   const page = browser?.contexts()[0]?.pages()[0];

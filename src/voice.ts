@@ -1,11 +1,13 @@
 import type { TurnEvent } from './client';
 
-export type VoicePhase = 'Connecting' | 'Listening' | 'Transcribing' | 'Speaking' | 'Mic off';
+export type VoicePhase = 'Connecting' | 'Reconnecting' | 'Listening' | 'Hearing you' | 'Transcribing' | 'Speaking' | 'Mic off';
 
 type VoiceCallbacks = {
   phase: (phase: VoicePhase) => void;
   level: (level: number) => void;
+  microphone: (label: string, inputs: MediaDeviceInfo[]) => void;
   transcript: (id: string, text: string, final: boolean) => void;
+  discardTranscript: (id: string) => void;
   event: (event: TurnEvent) => void;
   interrupted: (id: string) => void;
   playbackChanged: () => void;
@@ -13,7 +15,7 @@ type VoiceCallbacks = {
 };
 
 type VoiceEvent =
-  | { type: 'ready' | 'session.ended' }
+  | { type: 'ready' | 'session.ended' | 'session.renew' }
   | { type: 'transcript.delta' | 'transcript.final' | 'speech.started'; id: string; text: string }
   | { type: 'speech.chunk'; id: string; audio: string }
   | { type: 'transcript.failed' | 'speech.ended' | 'speech.failed'; id: string }
@@ -28,9 +30,15 @@ export class VoiceSession {
   private output?: AnalyserNode;
   private disposed = false;
   private ready = false;
+  private connected = false;
+  private renewalRequested = false;
+  private reconnectAttempts = 0;
+  private connectionTimer?: number;
+  private retryTimer?: number;
   private speaking = false;
   private loudFrames = 0;
   private quietFrames = 0;
+  private noiseFloor = 0.001;
   private preRoll: Float32Array[] = [];
   private replyId?: string;
   private replyStarted = false;
@@ -41,7 +49,7 @@ export class VoiceSession {
 
   constructor(private readonly ui: VoiceCallbacks) {}
 
-  async start() {
+  async start(deviceId = '') {
     this.ui.phase('Connecting');
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw new Error('Microphone access requires HTTPS or localhost.');
@@ -49,13 +57,28 @@ export class VoiceSession {
       this.context = context;
       await context.resume();
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}) },
       });
       if (this.disposed) {
         stream.getTracks().forEach((track) => track.stop());
         return;
       }
       this.stream = stream;
+      const track = stream.getAudioTracks()[0];
+      if (!track) throw new Error('No microphone input is available.');
+      track.addEventListener('ended', () => {
+        if (this.disposed) return;
+        this.ui.error('Microphone disconnected. Select an input and start voice again.');
+        this.stop();
+      }, { once: true });
+      this.ui.microphone(track.label, []);
+      void navigator.mediaDevices.enumerateDevices().then((devices) => {
+        if (this.disposed) return;
+        const inputs = devices.filter(({ kind, deviceId }) =>
+          kind === 'audioinput' && deviceId && deviceId !== 'default' && deviceId !== 'communications');
+        this.ui.microphone(track.label, inputs);
+      }).catch(() => {});
       await context.audioWorklet.addModule('/mic-processor.js');
       if (this.disposed) return;
 
@@ -69,19 +92,7 @@ export class VoiceSession {
       this.output.fftSize = 128;
       this.output.connect(context.destination);
 
-      const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      this.socket = new WebSocket(scheme + '//' + location.host + '/voice');
-      this.socket.onmessage = ({ data }) => this.onEvent(JSON.parse(data) as VoiceEvent);
-      this.socket.onclose = () => {
-        if (!this.disposed) {
-          this.ui.error('Voice disconnected. Start a new session to continue.');
-          this.stop();
-        }
-      };
-      this.socket.onerror = () => {
-        this.ui.error('Could not open the voice connection.');
-        this.stop();
-      };
+      this.connect();
     } catch (error) {
       if (!this.disposed) {
         this.ui.error(error instanceof Error ? error.message : 'Microphone setup failed.');
@@ -90,19 +101,77 @@ export class VoiceSession {
     }
   }
 
-  stopPlayback() {
+  private connect() {
+    if (this.disposed) return;
+    const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(scheme + '//' + location.host + '/voice');
+    this.socket = socket;
+    this.connectionTimer = window.setTimeout(() => socket.close(), 10_000);
+    socket.onmessage = ({ data }) => {
+      if (this.socket === socket) this.onEvent(JSON.parse(data) as VoiceEvent);
+    };
+    socket.onclose = () => {
+      if (this.disposed || this.socket !== socket) return;
+      window.clearTimeout(this.connectionTimer);
+      if (!this.connected || this.reconnectAttempts >= 2) {
+        this.ui.error('Voice disconnected. Start voice to continue.');
+        this.stop();
+        return;
+      }
+      const interrupted = this.speaking || Boolean(this.replyId);
+      if (this.replyId) {
+        if (this.replyStarted) this.ui.interrupted(this.replyId);
+        this.ui.discardTranscript(this.replyId);
+      }
+      this.resetPlayback();
+      this.speaking = false;
+      this.ready = false;
+      this.renewalRequested = false;
+      this.loudFrames = 0;
+      this.preRoll = [];
+      this.ui.level(0);
+      if (interrupted) {
+        this.ui.error('Your last voice turn may have been interrupted. Check the transcript before continuing.');
+        this.ui.playbackChanged();
+      }
+      this.ui.phase('Reconnecting');
+      this.retryTimer = window.setTimeout(() => this.connect(), 150 * ++this.reconnectAttempts);
+    };
+  }
+
+  private renewIfIdle() {
+    if (!this.ready || !this.renewalRequested || this.speaking || this.replyId) return;
+    this.ready = false;
+    this.ui.phase('Reconnecting');
+    this.socket?.close(1000, 'Renew voice connection');
+  }
+
+  stopPlayback(renew = true) {
     if (!this.replyId) return;
     this.send({ type: 'interrupt' });
     if (this.replyStarted) this.ui.interrupted(this.replyId);
     this.resetPlayback();
     this.ui.playbackChanged();
     if (this.ready) this.ui.phase('Listening');
+    if (renew) this.renewIfIdle();
+  }
+
+  sendUtterance() {
+    if (!this.speaking) return;
+    this.speaking = false;
+    this.loudFrames = 0;
+    const id = crypto.randomUUID();
+    this.replyId = id;
+    this.ui.phase('Transcribing');
+    this.send({ type: 'commit', id });
   }
 
   stop() {
     if (this.disposed) return;
-    this.stopPlayback();
+    this.stopPlayback(false);
     this.disposed = true;
+    window.clearTimeout(this.connectionTimer);
+    window.clearTimeout(this.retryTimer);
     this.recorder?.disconnect();
     this.stream?.getTracks().forEach((track) => track.stop());
     if (this.context && this.context.state !== 'closed') void this.context.close();
@@ -118,35 +187,34 @@ export class VoiceSession {
   private onFrame(frame: Float32Array) {
     if (!this.ready || this.disposed) return;
     const rms = Math.sqrt(frame.reduce((sum, sample) => sum + sample * sample, 0) / frame.length);
+    const playing = this.sources.size > 0;
     let level = rms;
-    if (this.output && this.sources.size) {
+    if (this.output && playing) {
       const samples = new Float32Array(this.output.fftSize);
       this.output.getFloatTimeDomainData(samples);
       level = Math.max(level, Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length));
     }
-    this.ui.level(Math.min(1, level * 10));
-    const audible = rms > 0.018;
+    this.ui.level(Math.min(1, Math.sqrt(level * 10)));
     if (!this.speaking) {
+      const startThreshold = Math.max(0.004, this.noiseFloor * 3, playing ? 0.018 : 0);
+      const audible = rms > startThreshold;
+      if (!audible && !playing) this.noiseFloor += (Math.min(rms, 0.012) - this.noiseFloor) * 0.08;
       this.preRoll.push(frame);
       if (this.preRoll.length > 4) this.preRoll.shift();
       this.loudFrames = audible ? this.loudFrames + 1 : 0;
       if (this.loudFrames < 2) return;
-      this.stopPlayback();
+      this.stopPlayback(false);
       this.speaking = true;
       this.quietFrames = 0;
+      this.ui.phase('Hearing you');
       this.preRoll.forEach((buffer) => this.sendPcm(buffer));
       this.preRoll = [];
       return;
     }
     this.sendPcm(frame);
-    this.quietFrames = audible ? 0 : this.quietFrames + 1;
-    if (this.quietFrames < 13) return;
-    this.speaking = false;
-    this.loudFrames = 0;
-    const id = crypto.randomUUID();
-    this.replyId = id;
-    this.ui.phase('Transcribing');
-    this.send({ type: 'commit', id });
+    const continueThreshold = Math.max(0.0025, this.noiseFloor * 1.6);
+    this.quietFrames = rms > continueThreshold ? 0 : this.quietFrames + 1;
+    if (this.quietFrames >= 13) this.sendUtterance();
   }
 
   private sendPcm(samples: Float32Array) {
@@ -170,10 +238,16 @@ export class VoiceSession {
     if ('turnId' in event) {
       this.ui.event(event);
     } else if (event.type === 'ready') {
+      window.clearTimeout(this.connectionTimer);
+      this.connected = true;
+      this.reconnectAttempts = 0;
       this.ready = true;
       this.ui.phase('Listening');
-    } else if (event.type === 'error' || event.type === 'session.ended') {
-      this.ui.error(event.type === 'error' ? event.message : 'Voice session ended. Start voice to continue.');
+    } else if (event.type === 'session.renew' || event.type === 'session.ended') {
+      this.renewalRequested = true;
+      this.renewIfIdle();
+    } else if (event.type === 'error') {
+      this.ui.error(event.message);
       this.stop();
     } else if (event.type === 'transcript.delta' || event.type === 'transcript.final') {
       if (event.text) this.ui.transcript(event.id, event.text, event.type === 'transcript.final');
@@ -189,6 +263,7 @@ export class VoiceSession {
         this.ui.error(event.type === 'speech.failed' ? 'Speech playback failed.' : 'Could not transcribe that utterance. Try again.');
         this.resetPlayback();
         this.ui.phase('Listening');
+        this.renewIfIdle();
       }
     }
   }
@@ -228,6 +303,7 @@ export class VoiceSession {
     this.resetPlayback();
     this.ui.phase('Listening');
     this.ui.playbackChanged();
+    this.renewIfIdle();
   }
 
   private resetPlayback() {

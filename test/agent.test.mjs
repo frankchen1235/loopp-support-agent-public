@@ -7,6 +7,7 @@ import WebSocket from 'ws';
 import { connect, migrate, one, seed } from '../server/data.mjs';
 import { damageEligibility, embeddingProvider, ingest, readPolicies, searchPolicies } from '../server/policies.mjs';
 import { textProvider } from '../server/model.mjs';
+import { specialistProviders } from '../server/orchestration.mjs';
 import { createAgent } from '../server/agent.mjs';
 import { supportServer } from '../server/index.mjs';
 
@@ -90,8 +91,90 @@ test('declines late Standard claims and routes missing seller terms to a ticket'
   const snapshot = await agent.snapshot(market);
   assert.equal(snapshot.refunds.length, 0);
   assert.equal(snapshot.tickets[0].reason, 'incomplete');
+  const steps = snapshot.traces.at(-1).tools.map(({ tool, detail }) => [tool, detail]);
+  assert.deepEqual(steps.filter(([name]) => name === 'reviewDamageProposal').map(([, detail]) =>
+    [detail.agent, detail.decision, detail.rechecked]), [['review', 'recheck', false], ['review', 'refer', true]]);
+  assert.deepEqual(steps.filter(([name]) => name === 'searchPolicies').map(([, detail]) =>
+    [detail.agent, detail.feedback]), [['policy', null], ['policy', { requestedBy: 'review', focus: 'seller-terms' }]]);
+  assert.equal(snapshot.quote, null);
   assert.match(await send(await newSession('demo-expired'), damage), /USD 29\.00.*standard-returns/s);
   assert.match(await send(await newSession(), 'My Studio keyboard arrived damaged. Can I get a refund?'), /CASE-/);
+});
+
+test('waits for selection between owned matches and confirms the selected order by voice', async () => {
+  const id = await newSession();
+  const options = await send(id, 'My headphones arrived damaged. Can I get a refund?');
+  assert.match(options, /ORD-1001.*Wave headphones/s);
+  assert.match(options, /ORD-1007.*Trail headphones/s);
+  assert.doesNotMatch(options, /ORD-100[23456]/);
+  const waiting = await agent.snapshot(id);
+  assert.equal(waiting.quote, null);
+  assert.ok(!waiting.traces.at(-1).tools.some((step) => step.tool === 'searchPolicies'));
+  assert.match(await send(id, yes), /don’t have a refund quote/);
+  assert.match(await send(id, 'ORD-1001 or ORD-1007?'), /choose one order number/);
+  assert.match(await send(id, 'ORD-1003'), /couldn’t verify/);
+  assert.match(await send(id, 'ORD-1006, Studio keyboard'), /couldn’t verify/);
+  assert.match(await send(id, 'Order number one zero zero seven.', { mode: 'voice' }), /USD 45\.00.*Trail headphones/s);
+  assert.match(await send(id, 'What is your return policy?'), /30 calendar days/);
+  assert.equal((await agent.snapshot(id)).quote.amount, 'USD 45.00');
+  assert.match(await send(id, 'Yes. Please refund it.', { mode: 'voice' }), /USD 45\.00.*Refund reference: RF-/s);
+  const complete = await agent.snapshot(id);
+  assert.equal(complete.refunds.length, 1);
+  assert.ok(!complete.traces.at(-1).tools.some((step) => step.detail.agent === 'review'));
+
+  const other = await newSession('demo-expired');
+  assert.match(await send(other, 'My laptop arrived damaged. Can I get a refund?'), /Which item or order number/);
+  assert.equal((await agent.snapshot(other)).quote, null);
+});
+
+test('records the domain handoff, corrects one wrong route, and keeps reserved orders read-only', async () => {
+  const id = await newSession();
+  assert.match(await send(id, 'Where is my order?'), /Order tracking.*not|Order tracking.*aren’t/);
+  let state = await agent.snapshot(id);
+  assert.deepEqual(state.traces.at(-1).tools.filter(({ tool }) => tool === 'routeRequest').map(({ detail }) =>
+    [detail.target, detail.available]), [['orders', false]]);
+  assert.ok(!state.traces.at(-1).tools.some(({ tool }) => tool === 'getOrder'));
+
+  const misrouted = createAgent(db, { embedding, model: async () => ({ intent: 'orders' }), date: () => base });
+  assert.match(await misrouted.runTurn({ sessionId: id, turnId: randomUUID(), mode: 'chat', text: damage }), /USD 29\.00/);
+  state = await misrouted.snapshot(id);
+  const last = state.traces.at(-1).tools;
+  assert.deepEqual(last.filter(({ tool }) => tool === 'routeRequest').map(({ detail }) => [detail.target, detail.from]),
+    [['orders', null], ['refund', 'orders']]);
+  assert.equal(last.filter(({ tool }) => tool === 'getOrder').length, 1);
+  assert.equal(state.refunds.length, 0);
+});
+
+test('independent Review Agent can veto a quote and cannot override the server’s eligibility gate', async () => {
+  const calls = [];
+  const provider = async (_url, options) => {
+    const request = JSON.parse(options.body);
+    const name = request.response_format.json_schema.name;
+    const input = JSON.parse(request.messages[1].content);
+    calls.push({ name, input });
+    const choice = name === 'assess_damage_policy' ? { decision: 'apply' } :
+      input.order.sellerType === 'direct' ? { decision: 'refer', focus: 'none' } : { decision: 'accept', focus: 'none' };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(choice) } }],
+      usage: { total_tokens: 30, prompt_tokens: 25, completion_tokens: 5 } });
+  };
+  const specialists = specialistProviders({ LOOPP_TEXT: 'openai', OPENAI_API_KEY: 'test' }, provider);
+  const reviewed = createAgent(db, { embedding, model, specialists, date: () => base });
+  for (const account of ['demo-plus', 'demo-marketplace']) {
+    const id = await reviewed.createSession(account);
+    const run = (text) => reviewed.runTurn({ sessionId: id, turnId: randomUUID(), mode: 'chat', text });
+    assert.match(await run(damage), /CASE-/);
+    assert.doesNotMatch(await run(yes), /RF-/);
+    const snapshot = await reviewed.snapshot(id);
+    assert.equal(snapshot.refunds.length, 0);
+    assert.equal(snapshot.quote, null);
+    assert.equal(snapshot.traces.at(-2).metrics.modelTokens, account === 'demo-marketplace' ? 120 : 60);
+  }
+  assert.deepEqual(calls.map(({ name }) => name), ['assess_damage_policy', 'review_damage_proposal',
+    'assess_damage_policy', 'review_damage_proposal', 'assess_damage_policy', 'review_damage_proposal']);
+  assert.equal(calls[1].input.proposal.decision, 'quote');
+  assert.equal(calls[3].input.proposal.decision, 'review');
+  assert.equal(calls[5].input.rechecked, true);
+  assert.ok(calls.every(({ input }) => !('ownerId' in input.order) && !('name' in input.order)));
 });
 
 test('asks for a missing order, avoids leaking other orders, and continues with the supplied ID', async () => {

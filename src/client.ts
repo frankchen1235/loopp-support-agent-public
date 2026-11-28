@@ -3,6 +3,7 @@ export type TurnEvent = {
   turnId: string;
   sequence?: number;
   tool?: string;
+  agent?: string;
   step?: number;
   text?: string;
   message?: string;

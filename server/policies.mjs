@@ -1,6 +1,8 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { hash } from './data.mjs';
 
+export const citationText = (items) => [...new Set(items.map((p) => p.title + ' (' + p.id + ', ' + p.version + ', ' + p.section + ')'))].join('; ');
+
 export const concepts = {
   damage: /\b(damag\w*|broken|defect\w*|crack\w*|shatter\w*|busted|dented|smashed|faulty|dead on arrival|doesn.t work)\b/i,
   deadline: /\b(window|deadline|days?|late|claim|report|long|time limit|eligible|eligibility)\b/i,

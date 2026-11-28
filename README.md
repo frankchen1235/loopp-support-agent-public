@@ -32,15 +32,36 @@ For frontend development, run `npm run dev` alongside the Node server on port 30
 
 ## Demo paths
 
-1. **Avery Park · Active Plus.** Send “My headphones arrived damaged yesterday. Can I get a refund?” The agent cites the Plus damage window and first-party refund rule and offers USD 29.00. Say or type “Yes, please refund it.” During voice playback, interrupt and ask “What’s the refund reference?” End voice and check the same reference in chat. Refresh and ask for it again. Repeating confirmation returns the original receipt.
+1. **Avery Park · Active Plus.** Send “My headphones arrived damaged. Can I get a refund?” Choose between the two account orders by typing `ORD-1001` or saying “Order number 1001.” The agent cites the Plus damage window and first-party refund rule and offers USD 29.00. Choosing `ORD-1007` instead offers USD 45.00 for Trail headphones. Say or type “Yes, please refund it.” During voice playback, interrupt and ask “What’s the refund reference?” Refresh and check the same reference in chat. Repeating confirmation returns the original receipt.
 2. **Jordan Lee · Standard.** Send the same damage request. The delivery is 18 days old and beyond the inclusive 14-day window. Casey Chen has an expired Plus membership and an order exactly 14 days old, so the same Standard rule permits a quote.
-3. **Morgan Diaz · Marketplace.** Send the damage request to receive a human review ticket. In **Turn details**, select **Order lookup failure** and send another message. The trace shows the failed attempt and the successful retry in the same conversation.
+3. **Morgan Diaz · Marketplace.** Send the damage request. In **Turn details**, find the Review Agent’s request for seller terms, the Policy Agent’s targeted recheck, and the support ticket when no seller-specific clause is available. Select **Order lookup failure** and send another message to see an independent lookup retry in the same turn.
 
 For the seeded refund, on Avery’s account ask “What is the refund status for ORD-1005?” The existing reference is `RF-DEMO1005`.
 
-## Conversation and safeguards
+To see the top-level dispatch, ask “Where is my order?” and open **Turn details**. The router selects the reserved Order & Delivery endpoint. Asking for a damaged-item refund selects the Refund Agent. A policy question selects the Policy FAQ Agent.
 
-React reads sequenced chat events from a POST/SSE response. The same-origin voice WebSocket forwards partial transcripts for display and calls the same server-side turn handler only on final transcripts. The handler verifies the account, selects a bounded workflow, checks order ownership, retrieves scoped policy evidence, then uses verified facts to compose the reply. The optional OpenAI text adapter supplies a structured intent and response style. Server rules control policy conclusions, amounts and write permissions.
+## V3 architecture
+
+Request understanding resolves the user’s intent and session context. The Request Router dispatches to the Refund, Policy FAQ, Order & Delivery, or general support endpoint. Order & Delivery is reserved. An endpoint may return a reason for reassignment before business execution. The router permits one reassign attempt per turn and records the handoff in **Turn details**. Short confirmations and an order selection during an active claim use the stored refund context.
+
+Inside the Refund Agent, the Policy Agent assesses evidence for the verified order and membership tier. The Review Agent checks the proposed refund against the order and clauses. Incomplete evidence triggers one targeted recheck. A verified reporting deadline gives a deterministic decline for a late claim. The refund transaction revalidates the stored quote after the customer confirms.
+
+| Layer | Loopp implementation |
+| --- | --- |
+| L1 · Application | React chat over SSE, voice over WebSocket, business endpoints and **Turn details**. Final speech transcripts enter the shared turn handler. |
+| L2 · Agent Orchestration | Request understanding and domain dispatch in `server/routing.mjs`. The Refund Agent in `server/refund.mjs` delegates assessment and independent review to `server/orchestration.mjs`. |
+| L3 · Agent Runtime | Session and turn leases in `server/agent.mjs`, bounded tool execution in `server/runtime.mjs`, and stored refund workflow state. Attempts, decisions and timeouts are recorded by turn. |
+| L4 · Capabilities | Account-scoped order lookup, policy RAG, deterministic eligibility evaluation, simulated refund transaction and escalation tickets. Only server-side workflows can execute writes. |
+| L5 · Models | Separate structured instructions for intent, policy assessment and review when using OpenAI text. Local rule implementations enable offline execution and testing. OpenAI Realtime transcription and streaming TTS power live voice. |
+| L6 · Data | PostgreSQL and pgvector hold the demo accounts, purchase history, document versions, conversations, pending quotes, receipts, tickets and traces. Embedded PGlite supports the same local workflows. |
+
+Routing selects the domain. Orchestrator–Workers handles the scoped damage claim, Evaluator–Optimizer handles the review and targeted policy recheck, and Sequential Workflow governs the refund transaction. The customer’s description and verified order form the damage report.
+
+## Continuous voice
+
+Final transcripts enter the same Request Router as chat. All business replies can go back through streaming TTS. When a connection reaches its time or audio budget, the browser waits for the active utterance and reply to finish, replaces the socket, and continues on the same support session and microphone. An interrupted connection can retry twice. Any interrupted utterance is identified on screen and must be repeated by the customer. The session restores any saved replies or refund receipts. Escalation creates a human support ticket and reads its reference aloud.
+
+## Conversation and safeguards
 
 Quotes expire after ten minutes and bind the session, order line, paid cents, currency and active policy versions and hashes. A refund transaction checks those fields again against the current facts under the same lock used by ingestion. A unique session/order-line key prevents duplicate simulated refunds. Both the next turn and the session endpoint can recover a committed receipt after SSE or playback is interrupted. The browser stops and clears queued audio on barge-in. Server audio telemetry records playback separately from the business outcome.
 
@@ -61,7 +82,7 @@ Out-of-domain prompts and wrong seller scopes are included. The tuning grid comp
 
 ## Provider and deployment acceptance
 
-Set `OPENAI_API_KEY` in the server environment to enable live voice. With a valid key, set `LOOPP_TEXT=openai` for structured text routing and `LOOPP_EMBEDDINGS=openai` for provider embeddings. Each can be enabled independently. Startup indexes chunks for the configured embedding model. `LOOPP_EMBEDDING_THRESHOLD` initially defaults to 0.60 for OpenAI embeddings and requires calibration with the chosen model. See [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat) and [OpenAI embeddings](https://developers.openai.com/api/docs/guides/embeddings).
+Set `OPENAI_API_KEY` in the server environment to enable live voice. Set `LOOPP_TEXT=openai` for structured request understanding and the Policy and Review Agents. `LOOPP_EMBEDDINGS=openai` is an independent option. Startup indexes chunks for the configured embedding model. `LOOPP_EMBEDDING_THRESHOLD` initially defaults to 0.60 for OpenAI embeddings and requires calibration with the chosen model. [OpenAI structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=chat) · [OpenAI embeddings](https://developers.openai.com/api/docs/guides/embeddings)
 
 The [Render Blueprint](https://render.com/docs/infrastructure-as-code) defines a free Node web service and a free PostgreSQL 17 database. It injects the database's private connection string into `DATABASE_URL` and limits the database to private connections. The Blueprint pins the synthetic evaluation date to `2026-11-25` so the demo order ages and eligibility cases stay reproducible. Render's free database expires after 30 days. [Blueprint reference](https://render.com/docs/blueprint-spec) · [Render PostgreSQL extensions](https://render.com/docs/postgresql-extensions) · [Free service limits](https://render.com/docs/free)
 
@@ -77,12 +98,16 @@ The check verifies the HTTPS session cookie, SSE events, citations, confirmed re
 
 The local deployment check passed against PostgreSQL 17.12 with pgvector 0.8.7. Startup applied three migrations and loaded eight policy chunks. Repeating ingestion re-embedded zero chunks. Chrome verified the text flows and fault recovery, and the database contained one refund after confirmation, repetition and reload.
 
-The [hosted demo](https://loopp-support-agent.onrender.com) passed the Day 1 HTTPS smoke check and the full Chrome deployment check using Render PostgreSQL. The first full startup ran before the Blueprint populated `DATABASE_URL` and safely failed. Once the database binding synced, the release passed readiness, secure session cookies, SSE, cited decisions, idempotent refunds, escalation and fault recovery.
+V2 passed the same local deployment check against a fresh PostgreSQL 17.12 and pgvector 0.8.7 container. The V2 checks also verified the second order selection, a single refund after repeated confirmation, and one marketplace policy recheck followed by a ticket.
+
+The hosted v1 release passed the Day 1 HTTPS smoke check and the full Chrome deployment check using Render PostgreSQL. The first full startup ran before the Blueprint populated `DATABASE_URL` and safely failed. Once the database binding synced, the release passed readiness, secure session cookies, SSE, cited decisions, idempotent refunds, escalation and fault recovery. [Hosted demo](https://loopp-support-agent.onrender.com)
 
 After configuring the service key, the hosted WSS connection and OpenAI realtime transcription handshake passed. A hosted Chrome check with synthesized input received 5.15 seconds of OpenAI speech and recorded completed browser playback. Using a physical microphone, the project owner confirmed Avery's USD 29.00 simulated refund, observed the playback interruption in the interface, and retrieved the same refund reference in a follow-up.
 
-Local automated tests cover repeated ingestion, policy and price boundaries, session isolation, explicit confirmation, duplicate requests, failures and retries, and the chat-to-voice receipt flow through simulated STT and TTS. The Chromium check uses an installed Google Chrome (or `CHROME_PATH`), synthesized microphone input, and mocked provider responses. It covers permission-denial recovery, chat quotation, spoken confirmation, playback interruption, receipt lookup after reload, marketplace review and fault recovery.
+Local automated tests cover order disambiguation, scoped policy and price boundaries, the Review Agent’s veto, the single recheck limit, explicit confirmation, duplicate requests and the chat-to-voice receipt flow. The Chromium check uses Google Chrome (or `CHROME_PATH`), synthetic microphone input and mocked STT/TTS. It exercises order selection, permission-denial recovery, spoken confirmation, playback interruption, receipt lookup after reload, marketplace review and fault recovery.
+
+V3 local acceptance also exercised a wrong domain assignment followed by one reassignment. A Chrome check with synthetic speech and real OpenAI services selected an order by voice, waited for automatic socket renewal, and confirmed the same saved quote on the new connection. The browser opened the microphone once, and the session recorded one simulated refund.
 
 ### Loom outline
 
-Use English and show the screen and camera for a 3–5 minute recording. Spend about 25 seconds introducing the store and shared turn flow. Spend around two minutes on Avery’s chat quote, spoken confirmation, barge-in and the same receipt in chat. Finish with Morgan’s ticket and a one-shot tool failure in **Turn details**. The delivery email needs the authorized private GitHub link, working HTTPS demo and recording links.
+Use English and show the screen and camera for a 3–5 minute recording. Spend about 25 seconds introducing the store and shared turn flow. Then show Avery’s order selection, quoted amount, spoken confirmation, barge-in and receipt lookup in chat. Finish with Morgan’s Policy Agent and Review Agent handoff, targeted recheck and ticket in **Turn details**. The delivery email needs the authorized private GitHub link, working HTTPS demo and recording links.

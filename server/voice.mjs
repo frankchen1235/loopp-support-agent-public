@@ -3,8 +3,10 @@ import WebSocket from 'ws';
 const sessionLimitMs = 2 * 60_000;
 const utteranceLimitBytes = 20 * 24_000 * 2;
 const audioLimitBytes = 60 * 24_000 * 2;
+const renewalGraceMs = 65_000;
 
-export function openVoice(client, config, { Socket = WebSocket, request = fetch } = {}) {
+export function openVoice(client, config, { Socket = WebSocket, request = fetch,
+  renewAfterMs = sessionLimitMs, renewAfterAudioBytes = audioLimitBytes - utteranceLimitBytes } = {}) {
   const provider = new Socket('wss://api.openai.com/v1/realtime?intent=transcription', {
     headers: { Authorization: 'Bearer ' + config.apiKey },
   });
@@ -15,6 +17,7 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
   let playback;
   let activeTurn;
   let lastPlayback;
+  let renewal;
   const pendingCommits = [];
   const utterances = new Map();
 
@@ -37,6 +40,12 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
   function fail(message) {
     send({ type: 'error', message });
     client.close(1011, 'Voice unavailable');
+  }
+
+  function requestRenewal(reason) {
+    if (renewal || client.readyState !== WebSocket.OPEN) return;
+    send({ type: 'session.renew', reason });
+    renewal = setTimeout(() => client.close(4000, 'Voice connection renewal'), renewalGraceMs);
   }
 
   provider.on('open', () => provider.send(JSON.stringify({
@@ -212,14 +221,13 @@ export function openVoice(client, config, { Socket = WebSocket, request = fetch 
     pendingCommits.push({ id: event.id, generation, committedAt: performance.now(), audioSeconds: inputBytes / 48_000 });
     inputBytes = 0;
     provider.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+    if (totalBytes >= renewAfterAudioBytes) requestRenewal('audio-budget');
   });
 
-  const expiration = setTimeout(() => {
-    send({ type: 'session.ended' });
-    client.close(1000, 'Voice session expired');
-  }, sessionLimitMs);
+  const expiration = setTimeout(() => requestRenewal('connection-age'), renewAfterMs);
   client.on('close', () => {
     clearTimeout(expiration);
+    clearTimeout(renewal);
     interrupt();
     provider.terminate();
   });

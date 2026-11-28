@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { setImmediate } from 'node:timers/promises';
+import { setImmediate, setTimeout as wait } from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openVoice } from '../server/voice.mjs';
@@ -14,19 +14,31 @@ class FakeSocket extends EventEmitter {
   receive(event) { this.emit('message', Buffer.from(JSON.stringify(event)), false); }
 }
 
-function setup(t, request) {
+function setup(t, request, options = {}) {
   const client = new FakeSocket();
   const provider = new FakeSocket();
   openVoice(client, { apiKey: 'fake', transcribeModel: 'fake-stt', speechModel: 'fake-tts',
     runTurn: () => 'Verified support response.' }, {
     Socket: function () { return provider; },
-    request,
+    request, ...options,
   });
   t.after(() => client.close());
   provider.emit('open');
   provider.receive({ type: 'session.updated' });
   return { client, provider };
 }
+
+test('a timed renewal leaves committed input and its reply on the existing socket', async (t) => {
+  const { client, provider } = setup(t, async () => new Response(Uint8Array.of(0, 0)), { renewAfterMs: 5 });
+  commit(client, provider);
+  await wait(15);
+  assert.deepEqual(client.sent.at(-1), { type: 'session.renew', reason: 'connection-age' });
+  assert.equal(client.readyState, 1);
+  provider.receive({ type: 'conversation.item.input_audio_transcription.completed', item_id: 'item-1', transcript: 'Hello' });
+  await setImmediate();
+  assert.equal(client.sent.at(-1).type, 'speech.ended');
+  assert.equal(client.readyState, 1);
+});
 
 function commit(client, provider) {
   client.emit('message', Buffer.alloc(5760), true);

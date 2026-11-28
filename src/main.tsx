@@ -10,7 +10,34 @@ const toolNames: Record<string, string> = {
   verifyAccount: 'Verify account', selectNextStep: 'Identify request', getOrder: 'Find order',
   searchPolicies: 'Search support policies', issueMockRefund: 'Submit simulated refund',
   createEscalationTicket: 'Open support ticket', checkRefundCommit: 'Check saved refund',
+  assessDamagePolicy: 'Assess damage policy', reviewDamageProposal: 'Review refund proposal',
+  routeRequest: 'Route to support agent',
 };
+const agentNames: Record<string, string> = {
+  supervisor: 'Supervisor', policy: 'Policy Agent', review: 'Review Agent',
+  reasoning: 'Request understanding', router: 'Request Router', refund: 'Refund Agent', faq: 'Policy FAQ Agent',
+  orders: 'Order & Delivery Agent', support: 'General support',
+};
+const decisions: Record<string, string> = {
+  apply: 'Apply scoped evidence', 'missing-evidence': 'Evidence missing',
+  accept: 'Accept proposal', recheck: 'Request policy recheck', refer: 'Refer to human review',
+};
+
+function stepLabel(tool: string, agent: unknown) {
+  const name = typeof agent === 'string' ? agentNames[agent] : undefined;
+  const label = toolNames[tool] ?? tool;
+  return name ? name + ' · ' + label : label;
+}
+
+function traceDecision(tool: string, detail: Record<string, unknown> | null) {
+  if (tool === 'routeRequest' && typeof detail?.target === 'string') {
+    const name = agentNames[detail.target] ?? detail.target;
+    return (detail.from ? 'Reassigned to ' : 'Assigned to ') + name + (detail.available === false ? ' (reserved)' : '');
+  }
+  if (tool === 'searchPolicies' && detail?.feedback) return 'Targeted policy recheck';
+  const decision = detail?.decision;
+  return typeof decision === 'string' ? decisions[decision] : undefined;
+}
 
 function App() {
   const voice = useRef<VoiceSession>(null);
@@ -24,12 +51,14 @@ function App() {
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [phase, setPhase] = useState<VoicePhase>('Mic off');
   const [level, setLevel] = useState(0);
+  const [microphoneId, setMicrophoneId] = useState('');
+  const [microphone, setMicrophone] = useState<{ label: string; inputs: MediaDeviceInfo[] }>({ label: '', inputs: [] });
   const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const [steps, setSteps] = useState<{ key: string; tool: string; status: string }[]>([]);
+  const [steps, setSteps] = useState<{ key: string; tool: string; status: string; agent?: string }[]>([]);
   const [traceId, setTraceId] = useState('');
 
   function store(next: Snapshot) {
@@ -104,7 +133,7 @@ function App() {
     if (event.type === 'turn.error') setNotice(event.message ?? 'The turn could not finish.');
     if (event.tool) {
       const key = event.turnId + ':' + event.step;
-      const step = { key, tool: event.tool, status: event.type.slice(5) };
+      const step = { key, tool: event.tool, status: event.type.slice(5), agent: event.agent };
       setSteps((previous) => [...previous.filter((item) => item.key !== key), step].sort((a, b) =>
         Number(a.key.split(':').at(-1)) - Number(b.key.split(':').at(-1))).slice(-12));
       setTraceId(event.turnId);
@@ -140,22 +169,35 @@ function App() {
       void refresh();
       return;
     }
+    startVoice(microphoneId);
+  }
+
+  function startVoice(deviceId: string) {
     setNotice('');
     const version = epoch.current;
     voice.current = new VoiceSession({
       phase: setPhase, level: setLevel,
+      microphone: (label, inputs) => setMicrophone({ label, inputs }),
       error: (error) => { if (epoch.current === version) setNotice(error); },
       transcript: (id, text, final) => {
         if (epoch.current !== version) return;
         message(id, 'user', text, !final, true);
         if (final) setSteps([]);
       },
+      discardTranscript: (id) => setMessages((previous) => previous.filter((message) => message.turn_id !== id || !message.draft)),
       event: (event) => eventReceived(event, version),
       interrupted: (id) => setMessages((previous) => previous.map((item) =>
         item.turn_id === id && item.role === 'assistant' ? { ...item, interrupted: true } : item)),
       playbackChanged: () => void refresh(version),
     });
-    void voice.current.start();
+    void voice.current.start(deviceId);
+  }
+
+  function chooseMicrophone(deviceId: string) {
+    setMicrophoneId(deviceId);
+    if (phase === 'Mic off') return;
+    voice.current?.stop();
+    startVoice(deviceId);
   }
 
   async function sendText(event: FormEvent) {
@@ -226,10 +268,21 @@ function App() {
           </div>
           <div className="actions">
             {phase === 'Speaking' && <button className="secondary" onClick={() => voice.current?.stopPlayback()}>Stop playback</button>}
+            {phase === 'Hearing you' && <button className="secondary" onClick={() => voice.current?.sendUtterance()}>Send audio</button>}
             <button onClick={toggleVoice} disabled={!voiceEnabled || !snapshot || switching}>
               {phase === 'Mic off' ? 'Start voice' : 'End voice'}
             </button>
           </div>
+          {microphone.inputs.length > 1 ? <div className="voice-device">
+            <label htmlFor="voice-microphone">Microphone</label>
+            <select id="voice-microphone" value={microphoneId} disabled={phase === 'Connecting' || phase === 'Reconnecting'}
+              onChange={(event) => chooseMicrophone(event.target.value)}>
+              <option value="">System default{!microphoneId && microphone.label ? ' (' + microphone.label + ')' : ''}</option>
+              {microphone.inputs.map(({ deviceId, label }, index) =>
+                <option key={deviceId} value={deviceId}>{label || 'Microphone ' + (index + 1)}</option>)}
+            </select>
+          </div> : phase !== 'Mic off' && microphone.label &&
+            <p className="voice-device">Microphone · {microphone.label}</p>}
         </div>
         {!voiceEnabled && <p className="notice">Live voice requires a configured server key. Chat is available.</p>}
         {notice && <p className="notice" role="alert">{notice}</p>}
@@ -241,7 +294,7 @@ function App() {
           </article>)}
         </div>
         {!!steps.length && <ul className="steps" aria-label="Current tool steps">{steps.map((step) => <li key={step.key}>
-          {toolNames[step.tool] ?? step.tool} · {step.status}
+          {stepLabel(step.tool, step.agent)} · {step.status}
         </li>)}</ul>}
         {snapshot?.quote && <p className="notice">Pending refund · {snapshot.quote.amount}. Confirm in chat or voice.</p>}
         <form className="composer" onSubmit={(event) => void sendText(event)}>
@@ -288,7 +341,8 @@ function App() {
             </>}
           </dl>
           <ol>{trace.tools.map((tool) => <li key={tool.step}>
-            {toolNames[tool.tool] ?? tool.tool} · {tool.status} · {display(tool.elapsedMs, ' ms')}
+            {stepLabel(tool.tool, tool.detail?.agent)} · {tool.status} · {display(tool.elapsedMs, ' ms')}
+            {traceDecision(tool.tool, tool.detail) && <span> · {traceDecision(tool.tool, tool.detail)}</span>}
             {tool.detail && <details><summary>Tool result</summary><pre>{JSON.stringify(tool.detail, null, 2)}</pre></details>}
           </li>)}</ol>
         </>}
