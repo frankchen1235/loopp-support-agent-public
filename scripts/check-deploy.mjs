@@ -29,7 +29,10 @@ try {
   const home = await page.goto(target.origin, { timeout: 90000 });
   assert.ok(home?.ok(), 'Could not load the demo homepage.');
   const accounts = page.getByLabel('Demo account');
-  await page.waitForFunction(() => document.querySelector('#account')?.value === 'demo-plus');
+  await page.waitForFunction(() => {
+    const select = document.querySelector('#account');
+    return select?.value === 'demo-plus' && !select.disabled;
+  });
   if (target.protocol === 'https:') {
     assert.ok((await context.cookies(target.origin)).some((cookie) =>
       cookie.name === 'loopp_session' && cookie.secure && cookie.httpOnly), 'Expected a secure HTTP-only session cookie.');
