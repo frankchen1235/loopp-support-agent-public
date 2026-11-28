@@ -12,6 +12,7 @@
     "start": "node server/index.mjs",
     "test": "node --test",
     "test:browser": "npm run build && node scripts/check-browser.mjs",
+    "test:deploy": "node scripts/check-deploy.mjs",
     "db:migrate": "node scripts/db.mjs migrate",
     "db:seed": "node scripts/db.mjs seed",
     "db:ingest": "node scripts/db.mjs ingest",

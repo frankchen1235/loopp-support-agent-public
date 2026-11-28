@@ -54,6 +54,7 @@ async function body(request) {
 
 export function supportServer(agent, { env = process.env, voiceOptions, allowVoiceWithoutKey = false } = {}) {
   const voiceEnabled = Boolean(env.OPENAI_API_KEY) || allowVoiceWithoutKey;
+  const database = env.DATABASE_URL?.trim() ? 'postgres' : 'pglite';
   const requests = new Map();
   let nextCleanup = Date.now() + 60_000;
   function limit(request) {
@@ -79,7 +80,7 @@ export function supportServer(agent, { env = process.env, voiceOptions, allowVoi
         if (path !== '/api/health') limit(request);
         const method = request.method;
         if (method === 'GET') {
-          if (path === '/api/health') return json(response, 200, { status: 'ok', dataReady: true, voiceEnabled });
+          if (path === '/api/health') return json(response, 200, { status: 'ok', dataReady: true, database, voiceEnabled });
           if (path === '/api/accounts') return json(response, 200, await agent.accounts());
           if (path === '/api/session') return json(response, 200, await agent.snapshot(id));
         }
@@ -166,7 +167,11 @@ export function supportServer(agent, { env = process.env, voiceOptions, allowVoi
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   if (existsSync('.env')) process.loadEnvFile('.env');
-  const db = await connect();
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+  if (process.env.RENDER === 'true' && !databaseUrl) {
+    throw new Error('DATABASE_URL is required on Render. Configure the service with its internal PostgreSQL URL.');
+  }
+  const db = await connect({ url: databaseUrl });
   try {
     const embedding = embeddingProvider();
     await migrate(db);
