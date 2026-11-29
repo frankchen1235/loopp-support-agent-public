@@ -27,17 +27,20 @@ export function createTurnRuntime({ db, sessionId, turnId, signal, emit, elapsed
       }
       result = await operation();
       const detail = { ...summarize(result), agent };
+      const elapsedMs = elapsed() - start;
       await db.query('UPDATE tool_runs SET status=$4,detail=$5,elapsed_ms=$6 WHERE session_id=$1 AND turn_id=$2 AND step=$3',
-        [sessionId, turnId, current, 'completed', JSON.stringify(detail), elapsed() - start]);
-      emit('tool.completed', { ...metadata, detail });
+        [sessionId, turnId, current, 'completed', JSON.stringify(detail), elapsedMs]);
+      emit('tool.completed', { ...metadata, detail, elapsedMs });
     } catch (error) {
       failedStep = name;
       const message = error.message?.startsWith('Demo fault:') ? error.message : signal.aborted ? 'Turn interrupted or timed out.' :
         error.name === 'TimeoutError' || error.name === 'AbortError' ? 'Operation timed out.' :
         /^(Text|Embedding) provider HTTP (429|5\d\d)$/.test(error.message) ? error.message : 'Operation unavailable.';
+      const elapsedMs = elapsed() - start;
+      const detail = { message, agent };
       await db.query('UPDATE tool_runs SET status=$4,detail=$5,elapsed_ms=$6 WHERE session_id=$1 AND turn_id=$2 AND step=$3',
-        [sessionId, turnId, current, 'failed', JSON.stringify({ message, agent }), elapsed() - start]);
-      emit('tool.failed', { ...metadata, message });
+        [sessionId, turnId, current, 'failed', JSON.stringify(detail), elapsedMs]);
+      emit('tool.failed', { ...metadata, message, detail, elapsedMs });
       throw error;
     }
     return result;

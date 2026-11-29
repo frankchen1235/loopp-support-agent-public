@@ -168,7 +168,7 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
           if (request.status === 'OPEN') await changeRequestStatus(tx, request, 'REFERRED', 'assistant');
           return saved;
         });
-      });
+      }, ({ reference }) => ({ reference }));
       const source = citationText(citations);
       const ticketReason = {
         incomplete: 'I couldn’t verify the applicable seller or refund terms.',

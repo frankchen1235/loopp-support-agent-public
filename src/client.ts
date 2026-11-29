@@ -7,6 +7,9 @@ export type TurnEvent = {
   step?: number;
   text?: string;
   message?: string;
+  detail?: Record<string, unknown>;
+  elapsedMs?: number;
+  outcome?: string;
 };
 
 export type Account = { id: string; name: string; tier: string; contractStatus: string };

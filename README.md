@@ -34,7 +34,7 @@ For frontend development, run `npm run dev` alongside the Node server on port 30
 
 1. **Avery Park · Active Plus.** Send “My headphones arrived damaged. Can I get a refund?” Choose from the numbered options by order number, product name or position. “The first one, please” selects Wave headphones for USD 29.00. “1007,” “the second one,” and “the Trail pair” select Trail headphones for USD 45.00. The quote cites the Plus damage window and first-party refund rule. Say or type “Yes, please refund it.” During playback, interrupt and ask “What’s the refund reference?” Refresh and check the same reference in chat. Repeating confirmation returns the original receipt.
 2. **Jordan Lee · Standard.** Send the same damage request. The delivery is 18 days old and beyond the inclusive 14-day window. The automated tests also check that an expired Plus membership uses the Standard window and qualifies at exactly 14 days.
-3. **Morgan Diaz · Marketplace.** Send the damage request. In **Turn details**, find the Review Agent’s request for seller terms, the Policy Agent’s targeted recheck, and the support ticket when no seller-specific clause is available. Select **Order lookup failure** and send another message to see an independent lookup retry in the same turn.
+3. **Morgan Diaz · Marketplace.** Send the damage request. On **Demo observer**, find the Review Agent’s request for seller terms, the Policy Agent’s targeted recheck, and the support ticket when no seller-specific clause is available. Select **Order lookup failure** and send another message to see an independent lookup retry in the same turn.
 
 For the seeded refund, on Avery’s account ask “What is the refund status for ORD-1005?” The reply says the Pocket speaker was already refunded and gives the existing reference `RF-DEMO1005`.
 
@@ -42,7 +42,7 @@ To try a different product, ask about a damaged Studio keyboard on Avery’s acc
 
 For a refund request with no product or reason, send “I want a refund.” The Refund Agent lists the account’s delivered orders. Choose an option and say what happened. For example, “The Trail pair, please” followed by “It arrived damaged” reaches the damage policy check, while “I changed my mind” opens a review ticket. Selection and the refund reason carry across chat and voice.
 
-To see the top-level dispatch, ask “Where is my order?” and open **Turn details**. The router selects the reserved Order & Delivery endpoint. Asking for a damaged-item refund selects the Refund Agent. A policy question selects the Policy FAQ Agent.
+To see the top-level dispatch, open **Demo observer** and ask “Where is my order?”. The router selects the reserved Order & Delivery endpoint. Asking for a damaged-item refund selects the Refund Agent. A policy question selects the Policy FAQ Agent.
 
 ## Saved requests and the staff desk
 
@@ -51,6 +51,12 @@ Each request has a persistent ID and keeps its transcript, selected order, and r
 To enable the staff desk, set `LOOPP_ADMIN_KEY` in the server environment to a strong random value of 24 characters or more, then restart the server. Open `/admin` and sign in with that key. The queue shows requests with conversation history. Open a request to view the transcript, the order, any escalation tickets, and the status history. Send a reply or update the status. A request in human review sends customer follow-ups to the staff desk. Staff can return it to the AI by setting it to **Open**. Customers see staff replies in their resumed conversation.
 
 The demo uses fictional accounts and a shared staff key. Customer access is granted by the resume code instead of the demo account selector. The customer page refreshes human-review requests when idle. The first release uses the existing chat and voice streams and keeps notification delivery inside the workspace.
+
+## Demo observer
+
+Open **Demo observer** from the customer workspace or visit `/demo`. Send a chat message or start a voice turn on the same page. The diagram highlights the active Agent, and the timeline shows dispatch, order selection, policy checks, retries, and handoff events as they happen. The request status stays visible above the conversation. Open **Turn details** here for original traces, usage metrics, or fault injection.
+
+For a recording, ask for a refund on Avery Park’s account to show order selection. Use Morgan Diaz’s marketplace order to show the Review Agent requesting a policy recheck and the handoff to staff. Select a finished turn to scrub through its saved steps or play them at a readable pace. **Follow live** returns to the current conversation.
 
 ## V3 architecture
 
@@ -122,4 +128,4 @@ V3 local acceptance exercised a wrong domain assignment followed by one reassign
 
 ### Loom outline
 
-Use English and show the screen and camera for a 3–5 minute recording. Spend about 25 seconds introducing the store and shared turn flow. Then show Avery’s order selection, quoted amount, spoken confirmation, barge-in and receipt lookup in chat. Finish with Morgan’s Policy Agent and Review Agent handoff, targeted recheck and ticket in **Turn details**. The delivery email needs the authorized private GitHub link, working HTTPS demo and recording links.
+Use English and show the screen and camera for a 3–5 minute recording. Spend about 25 seconds introducing the store and shared turn flow. Then show Avery’s order selection, quoted amount, spoken confirmation, barge-in and receipt lookup in chat. Finish with Morgan’s Policy Agent and Review Agent handoff, targeted recheck and ticket in **Demo observer**. The delivery email needs the authorized private GitHub link, working HTTPS demo and recording links.

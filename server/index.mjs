@@ -12,6 +12,7 @@ import { createAgent, TurnError } from './agent.mjs';
 import { adminAuth, adminCookie, adminSessionSeconds } from './admin-auth.mjs';
 
 const buildDir = resolve('dist');
+const appRoutes = new Set(['/', '/admin', '/admin/', '/demo', '/demo/']);
 const contentTypes = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -167,7 +168,7 @@ export function supportServer(agent, { env = process.env, voiceOptions, allowVoi
         return json(response, 404, { error: 'Unknown support endpoint.' });
       }
       if (request.method !== 'GET') return response.writeHead(405, { Allow: 'GET' }).end();
-      const file = resolve(buildDir, path === '/' || path === '/admin' || path === '/admin/' ? 'index.html' : '.' + path);
+      const file = resolve(buildDir, appRoutes.has(path) ? 'index.html' : '.' + path);
       if (!file.startsWith(buildDir + sep) || !contentTypes[extname(file)]) return response.writeHead(404).end();
       try {
         const contents = await readFile(file);

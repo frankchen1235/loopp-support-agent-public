@@ -17,7 +17,12 @@ const db = await connect({ url: '', directory: 'memory://' });
 await migrate(db);
 await seed(db, base);
 await ingest(db, embedding);
-const agent = createAgent(db, { embedding, date: () => base, model: textProvider({}) });
+const localModel = textProvider({});
+let observerDelay = false;
+const agent = createAgent(db, { embedding, date: () => base, async model(...args) {
+  if (observerDelay) await sleep(800);
+  return localModel(...args);
+} });
 let turns = 0;
 let audio = 0;
 let interruptions = 0;
@@ -154,16 +159,54 @@ try {
   await page.getByLabel('Demo account').selectOption('demo-marketplace');
   await page.getByText(new RegExp(receipt)).first().waitFor({ state: 'detached' });
   await send(damage);
-  await page.getByText(/support ticket CASE-/).waitFor();
+  await page.getByRole('log').getByText(/support ticket CASE-/).waitFor();
+  assert.equal(await page.getByText('Turn details', { exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('Current tool steps').count(), 0);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.getByRole('link', { name: 'Demo observer' }).click();
+  const observer = page.getByRole('complementary', { name: 'Demo observer' });
+  const architecture = observer.getByRole('region', { name: 'Agent architecture' });
+  const timeline = observer.getByRole('region', { name: 'Execution timeline' });
+  await timeline.getByText('Targeted policy recheck', { exact: true }).waitFor();
+  await observer.getByText('Policy recheck requested', { exact: true }).waitFor();
   await page.getByText('Turn details', { exact: true }).click();
-  await page.getByText('Request policy recheck', { exact: false }).waitFor();
-  assert.equal(await page.getByText('Targeted policy recheck', { exact: false }).count(), 1);
   await page.getByLabel('Inject a fault on the next turn').selectOption('tool.failed');
   await send(damage);
-  const failed = page.getByText(/Find order · failed/).last();
-  await failed.waitFor();
+  await timeline.getByText('Demo fault: tool.failed', { exact: true }).waitFor();
+  await page.getByRole('log').getByText(/support ticket CASE-/).nth(1).waitFor();
+  assert.ok((await observer.boundingBox()).x > (await input.boundingBox()).x);
+
+  const view = observer.getByLabel('View', { exact: true });
+  await view.selectOption({ label: 'Turn 1 · chat' });
+  await observer.getByRole('button', { name: 'Play replay', exact: true }).click();
+  await architecture.locator('[data-agent="supervisor"][aria-current="step"]').waitFor();
+  const scrubber = observer.getByRole('slider', { name: 'Replay step' });
+  await scrubber.press('Home');
+  await timeline.getByText('No steps at this point in the replay.', { exact: true }).waitFor();
+  await scrubber.press('End');
+  await timeline.getByText(/CASE-[A-Z0-9]+/).waitFor();
+
+  await view.selectOption('');
+  observerDelay = true;
+  await send(damage);
+  await architecture.locator('[data-agent="reasoning"][data-state="running"]').waitFor();
+  await observer.getByText('Chat · Completed', { exact: true }).waitFor();
+  observerDelay = false;
+  await timeline.getByText('Targeted policy recheck', { exact: true }).waitFor();
+
+  await page.getByRole('button', { name: 'Start voice', exact: true }).click();
+  await page.getByText('Listening', { exact: true }).waitFor();
+  await page.evaluate(() => window.injectSpeech());
+  await observer.getByText('Voice · Completed', { exact: true }).waitFor();
+  await timeline.getByText('Assigned to Refund Agent', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'End voice', exact: true }).click();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   assert.deepEqual(errors, []);
   console.log('Chromium synthetic flow passed: order selection, quiet voice confirmation, microphone selection, interruption, automatic renewal on the same microphone and session, receipt recovery, marketplace ticket and tool recovery.');
+  console.log('Demo observer passed: historical replay, live Agent highlights, marketplace recheck and ticket, voice updates, and mobile layout.');
 } catch (error) {
   console.error({ audio, turns, interruptions });
   const page = browser?.contexts()[0]?.pages()[0];

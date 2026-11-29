@@ -98,6 +98,9 @@ try {
   assert.equal(marketplace.refunds.length, 0);
   console.log('PASS cited Standard decline and marketplace escalation without refund');
 
+  assert.equal(await page.getByText('Turn details', { exact: true }).count(), 0);
+  await page.getByRole('link', { name: 'Demo observer' }).click();
+  await page.getByRole('complementary', { name: 'Demo observer' }).waitFor();
   await page.getByText('Turn details', { exact: true }).click();
   const faults = [
     ['model.429', 'selectNextStep'],
@@ -118,7 +121,7 @@ try {
   const trace = (await session()).traces.at(-1);
   assert.ok(Number.isFinite(trace.metrics.elapsedMs));
   assert.ok(Number.isFinite(trace.metrics.firstEventMs));
-  await page.getByText('Turn duration', { exact: true }).waitFor();
+  await page.locator('details.trace').getByText('Turn duration', { exact: true }).waitFor();
   await page.getByText('Text estimate', { exact: true }).waitFor();
   assert.deepEqual(errors, []);
   console.log('PASS injected 429, model timeout, retrieval failure, tool failure and visible turn metrics');

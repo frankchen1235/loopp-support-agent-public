@@ -1,46 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { VoiceSession, type VoicePhase } from './voice';
-import { ApiError, api, chat, requestStatusLabels, type Account, type Message, type Snapshot, type TurnEvent } from './client';
+import { ApiError, api, chat, requestStatusLabels, type Account, type Message, type Snapshot, type Trace, type TurnEvent } from './client';
 import { Admin } from './admin';
+import { DemoObserver } from './observer';
+import { stepLabel, traceDecision } from './trace-labels';
 import './styles.css';
+import './observer.css';
 
 const welcome = 'Ask about a damaged delivery, a return policy, or the status of a refund.';
 const peaks = [0.25, 0.4, 0.65, 0.42, 0.8, 0.59, 0.95, 0.7, 1, 0.55, 0.78, 0.39, 0.6, 0.3, 0.2];
-const toolNames: Record<string, string> = {
-  verifyAccount: 'Verify account', selectNextStep: 'Identify request', getOrder: 'Find order',
-  searchPolicies: 'Search support policies', issueMockRefund: 'Submit simulated refund',
-  createEscalationTicket: 'Open support ticket', checkRefundCommit: 'Check saved refund',
-  assessDamagePolicy: 'Assess damage policy', reviewDamageProposal: 'Review refund proposal',
-  routeRequest: 'Route to support agent',
-};
-const agentNames: Record<string, string> = {
-  supervisor: 'Supervisor', policy: 'Policy Agent', review: 'Review Agent',
-  reasoning: 'Request understanding', router: 'Request Router', refund: 'Refund Agent', faq: 'Policy FAQ Agent',
-  orders: 'Order & Delivery Agent', support: 'General support',
-};
-const decisions: Record<string, string> = {
-  apply: 'Apply scoped evidence', 'missing-evidence': 'Evidence missing',
-  accept: 'Accept proposal', recheck: 'Request policy recheck', refer: 'Refer to human review',
-};
 
-function stepLabel(tool: string, agent: unknown) {
-  const name = typeof agent === 'string' ? agentNames[agent] : undefined;
-  const label = toolNames[tool] ?? tool;
-  return name ? name + ' · ' + label : label;
-}
-
-function traceDecision(tool: string, detail: Record<string, unknown> | null) {
-  if (tool === 'routeRequest' && typeof detail?.target === 'string') {
-    const name = agentNames[detail.target] ?? detail.target;
-    return (detail.from ? 'Reassigned to ' : 'Assigned to ') + name + (detail.available === false ? ' (reserved)' : '');
-  }
-  if (tool === 'searchPolicies' && detail?.feedback) return 'Targeted policy recheck';
-  const decision = detail?.decision;
-  return typeof decision === 'string' ? decisions[decision] : undefined;
-}
-
-function App() {
+function App({ demo }: { demo: boolean }) {
   const voice = useRef<VoiceSession>(null);
   const chatRequest = useRef<AbortController>(null);
   const conversation = useRef<HTMLDivElement>(null);
@@ -59,7 +30,7 @@ function App() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [switching, setSwitching] = useState(false);
-  const [steps, setSteps] = useState<{ key: string; tool: string; status: string; agent?: string }[]>([]);
+  const [liveTrace, setLiveTrace] = useState<Trace | null>(null);
   const [traceId, setTraceId] = useState('');
   const [resumeInput, setResumeInput] = useState('');
   const [resumeCode, setResumeCode] = useState('');
@@ -123,7 +94,11 @@ function App() {
   useEffect(() => {
     const list = conversation.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, [messages, steps]);
+  }, [messages]);
+
+  useEffect(() => {
+    if (demo) document.title = 'Loopp Support · Demo Observer';
+  }, [demo]);
 
   useEffect(() => {
     if (!requestStatus || requestStatus === 'OPEN' || busy || switching || phase !== 'Mic off') return;
@@ -156,13 +131,28 @@ function App() {
     if (event.type === 'answer.delta' && event.text) message(event.turnId, 'assistant', event.text, true);
     if (event.type === 'turn.completed' || event.type === 'playback.updated') void refresh(version);
     if (event.type === 'turn.error') setNotice(event.message ?? 'The turn could not finish.');
-    if (event.tool) {
-      const key = event.turnId + ':' + event.step;
-      const step = { key, tool: event.tool, status: event.type.slice(5), agent: event.agent };
-      setSteps((previous) => [...previous.filter((item) => item.key !== key), step].sort((a, b) =>
-        Number(a.key.split(':').at(-1)) - Number(b.key.split(':').at(-1))).slice(-12));
-      setTraceId(event.turnId);
+    const { turnId, tool, step } = event;
+    if (demo && tool && step !== undefined) {
+      const entry = { step, tool, status: event.type === 'tool.started' ? 'running' : event.type.slice(5),
+        detail: { ...event.detail, agent: event.agent }, elapsedMs: event.elapsedMs ?? null };
+      setLiveTrace((previous) => previous?.id === turnId ? { ...previous,
+        tools: [...previous.tools.filter((item) => item.step !== step), entry].sort((a, b) => a.step - b.step),
+      } : previous);
+      setTraceId(turnId);
     }
+    if (event.type === 'turn.completed') finishTurn(turnId, event.outcome ?? 'completed');
+    if (event.type === 'turn.error') finishTurn(turnId, 'failed');
+  }
+
+  function beginTurn(id: string, mode: Trace['mode']) {
+    if (demo) setLiveTrace({ id, mode, outcome: 'running', metrics: null, tools: [] });
+  }
+
+  function finishTurn(id: string, outcome: string) {
+    setLiveTrace((previous) => previous?.id === id && previous.outcome === 'running' ? {
+      ...previous, outcome, tools: previous.tools.map((step) => step.status === 'running'
+        ? { ...step, status: outcome === 'failed' ? 'failed' : 'interrupted' } : step),
+    } : previous);
   }
 
   async function switchRequest(path: string, data: object) {
@@ -179,7 +169,7 @@ function App() {
       setResumeInput('');
       setCopied(false);
       seen.current.clear();
-      setSteps([]);
+      setLiveTrace(null);
       setTraceId('');
       setDraft('');
       setMessages([]);
@@ -219,6 +209,7 @@ function App() {
   function toggleVoice() {
     if (phase !== 'Mic off') {
       voice.current?.stop();
+      if (liveTrace?.mode === 'voice') finishTurn(liveTrace.id, 'interrupted');
       void refresh();
       return;
     }
@@ -235,9 +226,12 @@ function App() {
       transcript: (id, text, final) => {
         if (epoch.current !== version) return;
         message(id, 'user', text, !final, true);
-        if (final) setSteps([]);
+        if (final) beginTurn(id, 'voice');
       },
-      discardTranscript: (id) => setMessages((previous) => previous.filter((message) => message.turn_id !== id || !message.draft)),
+      discardTranscript: (id) => {
+        setMessages((previous) => previous.filter((message) => message.turn_id !== id || !message.draft));
+        if (epoch.current === version) finishTurn(id, 'interrupted');
+      },
       event: (event) => eventReceived(event, version),
       interrupted: (id) => setMessages((previous) => previous.map((item) =>
         item.turn_id === id && item.role === 'assistant' ? { ...item, interrupted: true } : item)),
@@ -262,7 +256,7 @@ function App() {
     chatRequest.current = controller;
     const id = crypto.randomUUID();
     setBusy(true);
-    setSteps([]);
+    beginTurn(id, 'chat');
     setNotice('');
     setDraft('');
     message(id, 'user', text, false, true);
@@ -270,6 +264,7 @@ function App() {
       await chat(id, text, (incoming) => eventReceived(incoming, version), controller.signal);
     } catch (error) {
       if (!controller.signal.aborted && version === epoch.current) {
+        finishTurn(id, 'interrupted');
         setMessages((previous) => previous.filter((item) => item.turn_id !== id || !item.draft));
         setNotice(error instanceof Error ? error.message : 'Chat failed. Try again.');
       }
@@ -297,9 +292,9 @@ function App() {
   const cost = (value: unknown) => typeof value === 'number' ? 'USD ' + value.toFixed(6) : 'Unavailable';
 
   return (
-    <main className="workspace">
+    <main className={demo ? 'workspace demo-workspace' : 'workspace'}>
       <header className="header">
-        <div className="brand"><span aria-hidden="true" className="mark">L</span><h1>Loopp Support</h1></div>
+        <div className="brand"><span aria-hidden="true" className="mark">L</span><h1>{demo ? 'Loopp Support · Demo Observer' : 'Loopp Support'}</h1></div>
         <div className="account">
           <label htmlFor="account">Demo account</label>
           <select id="account" value={snapshot?.accountId ?? ''} disabled={!snapshot || switching}
@@ -308,9 +303,12 @@ function App() {
               {account.name} · {account.tier}{account.contractStatus === 'expired' ? ' expired' : ''}
             </option>)}
           </select>
+          <a href={demo ? '/' : '/demo'}>{demo ? 'Customer workspace' : 'Demo observer'}</a>
           <a href="/admin">Staff desk</a>
         </div>
       </header>
+      <div className={demo ? 'demo-layout' : undefined}>
+        <div className={demo ? 'demo-customer' : undefined}>
       <section className="panel case-panel" aria-label="Support request">
         <div className="case-bar">
           <div className="case-identity">
@@ -386,9 +384,6 @@ function App() {
             <p>{item.text}</p>
           </article>)}
         </div>
-        {!!steps.length && <ul className="steps" aria-label="Current tool steps">{steps.map((step) => <li key={step.key}>
-          {stepLabel(step.tool, step.agent)} · {step.status}
-        </li>)}</ul>}
         {snapshot?.quote && <p className="notice">Pending refund · {snapshot.quote.amount}. Confirm in chat or voice.</p>}
         <form className="composer" onSubmit={(event) => void sendText(event)}>
           <input aria-label="Message" placeholder={resolved ? 'This request is resolved' : 'Type a message'} value={draft}
@@ -396,7 +391,7 @@ function App() {
           <button disabled={!draft.trim() || !snapshot || busy || switching || resolved}>{busy ? 'Sending…' : 'Send'}</button>
         </form>
       </section>
-      <details className="trace">
+      {demo && <details className="trace">
         <summary>Turn details</summary>
         <div className="trace-controls">
           <label>Inject a fault on the next turn
@@ -442,8 +437,13 @@ function App() {
               <pre>{JSON.stringify(tool.detail, null, 2)}</pre></details>}
           </li>)}</ol>
         </>}
-      </details>
+      </details>}
+        </div>
+        {demo && <DemoObserver key={snapshot?.request.id} traces={traces} liveTrace={liveTrace} />}
+      </div>
     </main>
   );
 }
-createRoot(document.getElementById('root')!).render(/^\/admin\/?$/.test(window.location.pathname) ? <Admin /> : <App />);
+const pathname = window.location.pathname;
+createRoot(document.getElementById('root')!).render(/^\/admin\/?$/.test(pathname)
+  ? <Admin /> : <App demo={/^\/demo\/?$/.test(pathname)} />);

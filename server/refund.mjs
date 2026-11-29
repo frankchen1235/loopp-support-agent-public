@@ -41,8 +41,12 @@ export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund
     }
     const { matches, needsSelection, options } = await retry('getOrder',
       () => findOrders(db, { accountId: account.id, session, intent, orderNumber, text, claim, date: date(), selectingOrder, answeringReason }),
-      ({ matches, needsSelection }) => ({ matches: matches.length === 1 ? 'one' : matches.length ? 'multiple' : 'none',
-        needsSelection: Boolean(needsSelection) || matches.length > 1 }));
+      ({ matches, needsSelection }) => {
+        const order = matches.length === 1 && !needsSelection ? matches[0] : null;
+        return { matches: matches.length === 1 ? 'one' : matches.length ? 'multiple' : 'none',
+          needsSelection: Boolean(needsSelection) || matches.length > 1,
+          ...(order && { orderNumber: order.order_id, productName: order.product_name }) };
+      });
     const order = matches.length === 1 && !needsSelection ? matches[0] : null;
     if (!order && answeringReason) {
       setDecision('refund-reason-required');
