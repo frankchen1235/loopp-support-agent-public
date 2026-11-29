@@ -7,23 +7,13 @@ import { amount, createRefundAgent } from './refund.mjs';
 import { answerPolicyQuestion } from './policy-faq.mjs';
 import { routeRequest, understandRequest } from './routing.mjs';
 import { createTurnRuntime, faults } from './runtime.mjs';
+import { addRequest, changeRequestStatus, createRequestStore, isId, TurnError } from './request-store.mjs';
 
-const sessionHours = 24;
-export { faults };
-const uuid = /^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
-export const isId = (value) => typeof value === 'string' && uuid.test(value);
+export { faults, isId, TurnError };
 const reference = (prefix) => prefix + '-' + randomUUID().slice(0, 12).replace('-', '').toUpperCase();
 const redact = (input) => ({ characters: input.length, topic: Object.keys(concepts).filter((key) => concepts[key].test(input)) });
-const ageSql = "created_at >= now() - interval '" + sessionHours + " hours'";
 const rate = (value) => typeof value === 'string' && value.trim() && Number.isFinite(Number(value)) && Number(value) >= 0
   ? Number(value) : null;
-
-export class TurnError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
 
 function contextAccount(account, date) {
   const contractStatus = account.tier === 'Standard' ? 'none' : account.ends >= date ? 'active' : 'expired';
@@ -35,9 +25,10 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
   specialists = specialistProviders(env), accountIds = demoAccountIds }) {
   const { reviewDamage } = createRefundReview({ specialists });
   const refund = createRefundAgent({ db, embedding, reviewDamage, issueMockRefund, date, now });
+  const requestStore = createRequestStore(db);
   const running = new Set();
   const activeSession = async (id) => isId(id) && one(db,
-    'SELECT * FROM sessions WHERE id=$1 AND owner_id=ANY($2::text[]) AND ' + ageSql, [id, accountIds]);
+    'SELECT * FROM sessions WHERE id=$1 AND owner_id=ANY($2::text[])', [id, accountIds]);
   const knownText = ['gpt-4o-mini', 'gpt-4o-mini-2024-07-18'].includes(env.OPENAI_TEXT_MODEL || 'gpt-4o-mini');
   const knownStt = (env.OPENAI_TRANSCRIBE_MODEL || 'gpt-live-transcribe') === 'gpt-live-transcribe';
   const knownTts = (env.OPENAI_TTS_MODEL || 'gpt-4o-mini-tts') === 'gpt-4o-mini-tts';
@@ -60,15 +51,20 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       throw new TurnError(400, 'Select a demo account.');
     }
     const id = randomUUID();
-    await db.query('INSERT INTO sessions (id,owner_id) VALUES ($1,$2)', [id, ownerId]);
+    await db.transaction(async (tx) => {
+      await tx.query('INSERT INTO sessions (id,owner_id) VALUES ($1,$2)', [id, ownerId]);
+      await addRequest(tx, id);
+    });
     return id;
   }
 
   async function snapshot(id) {
     const session = await activeSession(id);
     if (!session) throw new TurnError(404, 'Select a demo account to continue.');
-    const [messages, refunds, tickets, traces] = await Promise.all([
-      db.query('SELECT turn_id,role,text FROM messages WHERE session_id=$1 ORDER BY position', [id]),
+    const [request, messages, refunds, tickets, traces] = await Promise.all([
+      requestStore.get(id),
+      db.query("SELECT coalesce(turn_id::text,'staff-' || position::text) AS turn_id,role,text " +
+        'FROM messages WHERE session_id=$1 ORDER BY position', [id]),
       db.query('SELECT reference,paid_cents,currency FROM refunds WHERE session_id=$1 ORDER BY created_at', [id]),
       db.query('SELECT reference,reason FROM tickets WHERE session_id=$1', [id]),
       db.query('SELECT t.id,t.mode,t.outcome,t.metrics,r.step,r.tool,r.status,r.detail,r.elapsed_ms ' +
@@ -82,8 +78,8 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
         detail: row.detail, elapsedMs: row.elapsed_ms });
     }
     return {
-      accountId: session.owner_id, messages: messages.rows, refunds: refunds.rows, tickets: tickets.rows,
-      quote: session.pending_quote?.expiresAt > now() ? {
+      accountId: session.owner_id, request, messages: messages.rows, refunds: refunds.rows, tickets: tickets.rows,
+      quote: ['OPEN', 'REFERRED'].includes(request.status) && session.pending_quote?.expiresAt > now() ? {
         amount: amount(session.pending_quote.paidCents, session.pending_quote.currency), expiresAt: session.pending_quote.expiresAt,
       } : null,
       traces: [...trace.values()], fault: session.fault,
@@ -165,8 +161,13 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       decision = reason;
       const ticket = await tool('createEscalationTicket', async () => {
         signal.throwIfAborted();
-        return one(db, 'INSERT INTO tickets VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING reference',
-          [reference('CASE'), id, turnId, line?.id ?? null, reason, JSON.stringify(citations), runtime.failedStep ?? null]);
+        return db.transaction(async (tx) => {
+          const saved = await one(tx, 'INSERT INTO tickets VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING reference',
+            [reference('CASE'), id, turnId, line?.id ?? null, reason, JSON.stringify(citations), runtime.failedStep ?? null]);
+          const request = await one(tx, 'SELECT id,status FROM support_requests WHERE session_id=$1 FOR UPDATE', [id]);
+          if (request.status === 'OPEN') await changeRequestStatus(tx, request, 'REFERRED', 'assistant');
+          return saved;
+        });
       });
       const source = citationText(citations);
       const ticketReason = {
@@ -222,17 +223,27 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
         return reply?.text ?? '';
       }
       const count = await one(db, 'SELECT count(*)::int AS count FROM turns WHERE session_id=$1', [id]);
-      if (count.count >= 40) throw new TurnError(429, 'This demo session reached its message limit. Select a demo account to start again.');
-      await db.transaction(async (tx) => {
+      if (count.count >= 40) throw new TurnError(429, 'This demo request reached its message limit. Start a new request to continue.');
+      const staffOwned = await db.transaction(async (tx) => {
+        const request = await one(tx, 'SELECT id,status FROM support_requests WHERE session_id=$1 FOR UPDATE', [id]);
+        if (request.status === 'RESOLVED') throw new TurnError(409, 'This request has been resolved. Start a new request for more help.');
         await tx.query('INSERT INTO turns (session_id,id,mode,input) VALUES ($1,$2,$3,$4)', [id, turnId, mode, text]);
         await tx.query("INSERT INTO messages (session_id,turn_id,role,text) VALUES ($1,$2,'user',$3)", [id, turnId, text]);
+        await tx.query('UPDATE support_requests SET updated_at=now() WHERE id=$1', [request.id]);
+        if (request.status === 'WAITING_FOR_CUSTOMER') await changeRequestStatus(tx, request, 'IN_REVIEW', 'customer');
+        return ['IN_REVIEW', 'WAITING_FOR_CUSTOMER'].includes(request.status);
       });
       opened = true;
-      if (session.fault) {
-        const consumed = await one(db, 'UPDATE sessions SET fault=NULL WHERE id=$1 AND fault=$2 RETURNING id', [id, session.fault]);
-        if (consumed) runtime.injectFault(session.fault);
+      if (staffOwned) {
+        decision = 'staff-follow-up';
+        answer = 'Your message was added to this request for the human support team.';
+      } else {
+        if (session.fault) {
+          const consumed = await one(db, 'UPDATE sessions SET fault=NULL WHERE id=$1 AND fault=$2 RETURNING id', [id, session.fault]);
+          if (consumed) runtime.injectFault(session.fault);
+        }
+        answer = await execute(session);
       }
-      answer = await execute(session);
       if (empathetic && decision === 'quoted') answer = 'I’m sorry your item arrived damaged. ' + answer;
     } catch (error) {
       if (!opened) throw error;
@@ -274,5 +285,5 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       [id, turnId, JSON.stringify(values)]);
   }
 
-  return { accounts, createSession, activeSession, snapshot, setFault, runTurn, recordAudio };
+  return { accounts, createSession, activeSession, snapshot, setFault, runTurn, recordAudio, requestStore };
 }

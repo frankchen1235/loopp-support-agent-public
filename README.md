@@ -44,6 +44,14 @@ For a refund request with no product or reason, send “I want a refund.” The 
 
 To see the top-level dispatch, ask “Where is my order?” and open **Turn details**. The router selects the reserved Order & Delivery endpoint. Asking for a damaged-item refund selects the Refund Agent. A policy question selects the Policy FAQ Agent.
 
+## Saved requests and the staff desk
+
+Each request has a persistent ID and keeps its transcript, selected order, and refund state across browser sessions. Open **Save or resume a request**, create a resume code, and paste that code into the same panel on another device. Creating a replacement code invalidates the old code for new sign-ins. Treat the code like a password. Starting a new request or selecting a demo account creates a separate request.
+
+To enable the staff desk, set `LOOPP_ADMIN_KEY` in the server environment to a strong random value of 24 characters or more, then restart the server. Open `/admin` and sign in with that key. The queue shows requests with conversation history. Open a request to view the transcript, the order, any escalation tickets, and the status history. Send a reply or update the status. A request in human review sends customer follow-ups to the staff desk. Staff can return it to the AI by setting it to **Open**. Customers see staff replies in their resumed conversation.
+
+The demo uses fictional accounts and a shared staff key. Customer access is granted by the resume code instead of the demo account selector. The customer page refreshes human-review requests when idle. The first release uses the existing chat and voice streams and keeps notification delivery inside the workspace.
+
 ## V3 architecture
 
 Request understanding resolves the user’s intent and session context. The Request Router dispatches to the Refund, Policy FAQ, Order & Delivery, or general support endpoint. Order & Delivery is reserved. An endpoint may return a reason for reassignment before business execution. The router permits one reassign attempt per turn and records the handoff in **Turn details**. Short confirmations and an order selection during an active claim use the stored refund context.

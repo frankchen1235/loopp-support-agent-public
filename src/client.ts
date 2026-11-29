@@ -10,7 +10,15 @@ export type TurnEvent = {
 };
 
 export type Account = { id: string; name: string; tier: string; contractStatus: string };
-export type Message = { turn_id: string; role: 'user' | 'assistant'; text: string; draft?: boolean; interrupted?: boolean };
+export const requestStatusLabels = {
+  OPEN: 'Open',
+  REFERRED: 'Referred',
+  IN_REVIEW: 'In human review',
+  WAITING_FOR_CUSTOMER: 'Waiting for customer',
+  RESOLVED: 'Resolved',
+};
+export type RequestStatus = keyof typeof requestStatusLabels;
+export type Message = { turn_id: string; role: 'user' | 'assistant' | 'staff'; text: string; draft?: boolean; interrupted?: boolean };
 export type Trace = {
   id: string;
   mode: 'chat' | 'voice';
@@ -19,10 +27,15 @@ export type Trace = {
   tools: { step: number; tool: string; status: string; elapsedMs: number | null; detail: Record<string, unknown> | null }[];
 };
 export type Snapshot = {
-  accountId: string; messages: Message[]; quote: { amount: string; expiresAt: number } | null;
+  accountId: string; request: { id: string; status: RequestStatus; updated_at: string };
+  messages: Message[]; quote: { amount: string; expiresAt: number } | null;
   refunds: { reference: string }[]; tickets: { reference: string; reason: string }[];
   traces: Trace[]; fault: string | null;
 };
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
 
 export async function api<T>(path: string, data?: object): Promise<T> {
   const response = await fetch(path, data && {
@@ -30,7 +43,7 @@ export async function api<T>(path: string, data?: object): Promise<T> {
   });
   if (!response.ok) {
     const details = await response.json().catch(() => ({}));
-    throw new Error(details.error || 'Support is temporarily unavailable.');
+    throw new ApiError(response.status, details.error || 'Support is temporarily unavailable.');
   }
   return response.json();
 }

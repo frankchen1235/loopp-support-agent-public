@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { VoiceSession, type VoicePhase } from './voice';
-import { api, chat, type Account, type Message, type Snapshot, type TurnEvent } from './client';
+import { ApiError, api, chat, requestStatusLabels, type Account, type Message, type Snapshot, type TurnEvent } from './client';
+import { Admin } from './admin';
 import './styles.css';
 
 const welcome = 'Ask about a damaged delivery, a return policy, or the status of a refund.';
@@ -60,16 +61,27 @@ function App() {
   const [switching, setSwitching] = useState(false);
   const [steps, setSteps] = useState<{ key: string; tool: string; status: string; agent?: string }[]>([]);
   const [traceId, setTraceId] = useState('');
+  const [resumeInput, setResumeInput] = useState('');
+  const [resumeCode, setResumeCode] = useState('');
+  const [creatingCode, setCreatingCode] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const requestStatus = snapshot?.request.status;
+  const resolved = requestStatus === 'RESOLVED';
 
   function store(next: Snapshot) {
     setSnapshot(next);
     setMessages((previous) => {
       const ids = new Set(next.messages.map((message) => message.turn_id + message.role));
-      return [
+      const merged = [
         ...next.messages.map((saved) => ({ ...saved,
           interrupted: previous.find((old) => old.turn_id === saved.turn_id && old.role === saved.role)?.interrupted })),
         ...previous.filter((message) => message.draft && !ids.has(message.turn_id + message.role)),
       ];
+      return merged.length === previous.length && merged.every((item, index) => {
+        const old = previous[index];
+        return item.turn_id === old.turn_id && item.role === old.role && item.text === old.text &&
+          item.draft === old.draft && item.interrupted === old.interrupted;
+      }) ? previous : merged;
     });
   }
 
@@ -91,8 +103,10 @@ function App() {
         if (!active) return;
         setVoiceEnabled(health.voiceEnabled);
         setAccounts(items);
-        const next = await api<Snapshot>('/api/session').catch(() =>
-          items.length ? api<Snapshot>('/api/session', { accountId: items[0].id }) : null);
+        const next = await api<Snapshot>('/api/session').catch((error) => {
+          if (!(error instanceof ApiError) || error.status !== 404) throw error;
+          return items.length ? api<Snapshot>('/api/session', { accountId: items[0].id }) : null;
+        });
         if (active && next) store(next);
       } catch {
         if (active) setNotice('Could not load the support workspace. Refresh to try again.');
@@ -110,6 +124,17 @@ function App() {
     const list = conversation.current;
     if (list) list.scrollTop = list.scrollHeight;
   }, [messages, steps]);
+
+  useEffect(() => {
+    if (!requestStatus || requestStatus === 'OPEN' || busy || switching || phase !== 'Mic off') return;
+    const update = () => { if (document.visibilityState === 'visible') void refresh(); };
+    const timer = window.setInterval(update, 5000);
+    window.addEventListener('focus', update);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', update);
+    };
+  }, [requestStatus, busy, switching, phase]);
 
   function message(id: string, role: Message['role'], text: string, append = false, partial = false) {
     setMessages((previous) => {
@@ -140,7 +165,7 @@ function App() {
     }
   }
 
-  async function selectAccount(accountId: string) {
+  async function switchRequest(path: string, data: object) {
     if (switching) return;
     setSwitching(true);
     setNotice('');
@@ -149,17 +174,45 @@ function App() {
     voice.current?.stop();
     setBusy(false);
     try {
-      const next = await api<Snapshot>('/api/session', { accountId });
+      const next = await api<Snapshot>(path, data);
+      setResumeCode('');
+      setResumeInput('');
+      setCopied(false);
       seen.current.clear();
       setSteps([]);
       setTraceId('');
       setDraft('');
       setMessages([]);
       store(next);
-    } catch {
-      setNotice('Could not switch accounts. Try again.');
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not open the support request.');
     } finally {
       setSwitching(false);
+    }
+  }
+
+  async function createResumeCode() {
+    if (!snapshot || creatingCode || switching) return;
+    const version = epoch.current;
+    setCreatingCode(true);
+    setNotice('');
+    setCopied(false);
+    try {
+      const next = await api<{ code: string }>('/api/requests/resume-code', {});
+      if (version === epoch.current) setResumeCode(next.code);
+    } catch (error) {
+      if (version === epoch.current) setNotice(error instanceof Error ? error.message : 'Could not create a resume code.');
+    } finally {
+      setCreatingCode(false);
+    }
+  }
+
+  async function copyResumeCode() {
+    try {
+      await navigator.clipboard.writeText(resumeCode);
+      setCopied(true);
+    } catch {
+      setNotice('Select the resume code and copy it manually.');
     }
   }
 
@@ -203,7 +256,7 @@ function App() {
   async function sendText(event: FormEvent) {
     event.preventDefault();
     const text = draft.trim();
-    if (!text || busy || !snapshot || switching) return;
+    if (!text || busy || !snapshot || switching || resolved) return;
     const version = epoch.current;
     const controller = new AbortController();
     chatRequest.current = controller;
@@ -250,13 +303,51 @@ function App() {
         <div className="account">
           <label htmlFor="account">Demo account</label>
           <select id="account" value={snapshot?.accountId ?? ''} disabled={!snapshot || switching}
-            onChange={(event) => void selectAccount(event.target.value)}>
+            onChange={(event) => void switchRequest('/api/session', { accountId: event.target.value })}>
             {accounts.map((account) => <option key={account.id} value={account.id}>
               {account.name} · {account.tier}{account.contractStatus === 'expired' ? ' expired' : ''}
             </option>)}
           </select>
+          <a href="/admin">Staff desk</a>
         </div>
       </header>
+      <section className="panel case-panel" aria-label="Support request">
+        <div className="case-bar">
+          <div className="case-identity">
+            <h2>Support request {snapshot && <code title={snapshot.request.id}>{snapshot.request.id.slice(0, 8).toUpperCase()}</code>}</h2>
+            {requestStatus && <span className="case-status" data-status={requestStatus}>{requestStatusLabels[requestStatus]}</span>}
+          </div>
+          <button className="secondary" disabled={!snapshot || switching || busy}
+            onClick={() => void switchRequest('/api/session', { accountId: snapshot?.accountId })}>New request</button>
+        </div>
+        <details className="case-tools">
+          <summary>Save or resume a request</summary>
+          <div className="case-controls">
+            <div>
+              <button className="secondary" disabled={!snapshot || switching || creatingCode}
+                onClick={() => void createResumeCode()}>{resumeCode ? 'Replace resume code' : 'Create resume code'}</button>
+              {resumeCode && <>
+                <div className="resume-code">
+                  <input aria-label="Resume code to save" value={resumeCode} readOnly onFocus={(event) => event.target.select()} />
+                  <button className="secondary" onClick={() => void copyResumeCode()}>{copied ? 'Copied' : 'Copy'}</button>
+                </div>
+                <p>Keep this code private. It gives access to this request and its conversation.</p>
+              </>}
+            </div>
+            <form onSubmit={(event) => {
+              event.preventDefault();
+              if (resumeInput.trim()) void switchRequest('/api/requests/resume', { code: resumeInput });
+            }}>
+              <label htmlFor="request-resume">Resume an existing request</label>
+              <div className="resume-code">
+                <input id="request-resume" placeholder="Paste resume code" autoComplete="off" spellCheck={false}
+                  value={resumeInput} onChange={(event) => setResumeInput(event.target.value)} maxLength={80} />
+                <button disabled={!resumeInput.trim() || switching || busy}>Resume</button>
+              </div>
+            </form>
+          </div>
+        </details>
+      </section>
       <section className="panel" aria-label="Support conversation">
         <div className="voice">
           <div><h2>Live voice</h2><p>AI-generated voice</p></div>
@@ -269,7 +360,7 @@ function App() {
           <div className="actions">
             {phase === 'Speaking' && <button className="secondary" onClick={() => voice.current?.stopPlayback()}>Stop playback</button>}
             {phase === 'Hearing you' && <button className="secondary" onClick={() => voice.current?.sendUtterance()}>Send audio</button>}
-            <button onClick={toggleVoice} disabled={!voiceEnabled || !snapshot || switching}>
+            <button onClick={toggleVoice} disabled={!voiceEnabled || !snapshot || switching || (resolved && phase === 'Mic off')}>
               {phase === 'Mic off' ? 'Start voice' : 'End voice'}
             </button>
           </div>
@@ -288,8 +379,10 @@ function App() {
         {notice && <p className="notice" role="alert">{notice}</p>}
         <div className="conversation" ref={conversation} role="log" aria-label="Conversation transcript">
           <article className="message"><span>Loopp Support</span><p>{welcome}</p></article>
-          {messages.map((item) => <article key={item.turn_id + item.role} className={'message ' + (item.role === 'user' ? 'user' : '')}>
-            <span>{item.role === 'user' ? 'You' : 'Loopp Support'}{item.interrupted ? ' · playback interrupted' : ''}</span>
+          {messages.map((item) => <article key={item.turn_id + item.role}
+            className={'message ' + (item.role === 'user' ? 'user' : item.role === 'staff' ? 'staff-message' : '')}>
+            <span>{item.role === 'user' ? 'You' : item.role === 'staff' ? 'Human support' : 'Loopp Support'}
+              {item.interrupted ? ' · playback interrupted' : ''}</span>
             <p>{item.text}</p>
           </article>)}
         </div>
@@ -298,9 +391,9 @@ function App() {
         </li>)}</ul>}
         {snapshot?.quote && <p className="notice">Pending refund · {snapshot.quote.amount}. Confirm in chat or voice.</p>}
         <form className="composer" onSubmit={(event) => void sendText(event)}>
-          <input aria-label="Message" placeholder="Type a message" value={draft}
-            onChange={(event) => setDraft(event.target.value)} maxLength={1000} />
-          <button disabled={!draft.trim() || !snapshot || busy || switching}>{busy ? 'Sending…' : 'Send'}</button>
+          <input aria-label="Message" placeholder={resolved ? 'This request is resolved' : 'Type a message'} value={draft}
+            onChange={(event) => setDraft(event.target.value)} maxLength={1000} disabled={resolved} />
+          <button disabled={!draft.trim() || !snapshot || busy || switching || resolved}>{busy ? 'Sending…' : 'Send'}</button>
         </form>
       </section>
       <details className="trace">
@@ -353,4 +446,4 @@ function App() {
     </main>
   );
 }
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(/^\/admin\/?$/.test(window.location.pathname) ? <Admin /> : <App />);

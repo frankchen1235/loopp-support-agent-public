@@ -43,6 +43,105 @@ test('the public demo exposes only Avery, Jordan, and Morgan and rejects retired
   await assert.rejects(publicAgent.snapshot(retired), { status: 404 });
 });
 
+test('saved requests resume across browsers and staff complete an authenticated handoff', async () => {
+  const key = 'test-only-staff-key-for-acceptance';
+  const server = supportServer(agent, { env: { LOOPP_ADMIN_KEY: key } });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = 'http://127.0.0.1:' + server.address().port;
+
+  function client() {
+    const cookies = new Map();
+    return async (path, value, expected = 200) => {
+      const headers = new Headers({ Cookie: [...cookies.values()].join('; ') });
+      if (value !== undefined) {
+        headers.set('Origin', origin);
+        headers.set('Content-Type', 'application/json');
+      }
+      const response = await fetch(origin + path, { headers, method: value === undefined ? 'GET' : 'POST',
+        body: value === undefined ? undefined : JSON.stringify(value) });
+      for (const value of response.headers.getSetCookie()) {
+        const pair = value.split(';')[0];
+        cookies.set(pair.split('=')[0], pair);
+      }
+      const body = await response.text();
+      assert.equal(response.status, expected, body);
+      return response.headers.get('content-type').startsWith('text/event-stream') ? body : JSON.parse(body);
+    };
+  }
+  const send = (client, text, status = 200) => client('/api/chat', { text, turnId: randomUUID() }, status);
+
+  try {
+    const firstDevice = client();
+    const first = await firstDevice('/api/session', { accountId: 'demo-plus' }, 201);
+    assert.equal(first.request.status, 'OPEN');
+    assert.match(await send(firstDevice, 'I want a refund.'), /Trail/i);
+    const originalCode = (await firstDevice('/api/requests/resume-code', {})).code;
+    const replacement = (await firstDevice('/api/requests/resume-code', {})).code;
+    assert.notEqual(replacement, originalCode);
+    await db.query("UPDATE request_access SET expires_at=now()-interval '1 second' WHERE request_id=$1", [first.request.id]);
+    await firstDevice('/api/session', undefined, 404);
+
+    const secondDevice = client();
+    const empty = await secondDevice('/api/session', { accountId: 'demo-plus' }, 201);
+    assert.notEqual(empty.request.id, first.request.id);
+    assert.deepEqual(empty.messages, []);
+    await secondDevice('/api/requests/resume', { code: originalCode }, 404);
+    const resumed = await secondDevice('/api/requests/resume', { code: replacement });
+    assert.equal(resumed.request.id, first.request.id);
+    assert.equal(resumed.messages[0].text, 'I want a refund.');
+    assert.match(await send(secondDevice, 'The Trail pair, please.'), /reason for the refund/i);
+    assert.match(await send(secondDevice, 'It arrived damaged.'), /USD 45\.00/);
+    await firstDevice('/api/requests/resume', { code: replacement });
+    await send(firstDevice, yes);
+    assert.match(await send(secondDevice, yes), /already refunded/);
+    assert.equal((await secondDevice('/api/session')).refunds.length, 1);
+
+    const customer = client();
+    const marketplace = await customer('/api/session', { accountId: 'demo-marketplace' }, 201);
+    assert.match(await send(customer, damage), /support ticket CASE-/);
+    const escalated = await customer('/api/session');
+    assert.equal(escalated.request.status, 'REFERRED');
+    const followUpCode = (await customer('/api/requests/resume-code', {})).code;
+    const path = '/api/admin/requests/' + marketplace.request.id;
+    await customer(path, undefined, 401);
+
+    const staff = client();
+    await staff('/api/admin/requests', undefined, 401);
+    await staff('/api/admin/session', { key: 'wrong-key' }, 401);
+    await staff('/api/admin/session', { key });
+    const queue = await staff('/api/admin/requests?status=REFERRED');
+    assert.ok(queue.some((item) => item.id === marketplace.request.id));
+    const detail = await staff(path);
+    assert.equal(detail.messages[0].text, damage);
+    assert.equal(detail.tickets[0].reference, escalated.tickets[0].reference);
+    assert.equal('resume_hash' in detail, false);
+    assert.equal('session_id' in detail, false);
+    const reply = { status: 'WAITING_FOR_CUSTOMER', reply: 'Can you share the number shown on the shipping label?', actionId: randomUUID() };
+    await staff(path, reply);
+    await staff(path, reply);
+    const returningCustomer = client();
+    const waiting = await returningCustomer('/api/requests/resume', { code: followUpCode });
+    assert.equal(waiting.request.id, marketplace.request.id);
+    assert.equal(waiting.request.status, 'WAITING_FOR_CUSTOMER');
+    assert.equal(waiting.messages.filter((message) => message.role === 'staff').length, 1);
+    assert.match(await send(returningCustomer, 'The label says ABC-123.'), /human support team/);
+    const later = await staff(path);
+    assert.equal(later.status, 'IN_REVIEW');
+    assert.ok(later.messages.some((message) => message.text === 'The label says ABC-123.'));
+    assert.deepEqual(later.history.map((entry) => [entry.status, entry.actor]), [
+      ['OPEN', 'customer'], ['REFERRED', 'assistant'], ['WAITING_FOR_CUSTOMER', 'staff'], ['IN_REVIEW', 'customer'],
+    ]);
+    await staff(path, { status: 'RESOLVED', reply: '' });
+    await send(customer, 'Has this been handled?', 409);
+    assert.equal((await customer('/api/session')).request.status, 'RESOLVED');
+    await staff('/api/admin/logout', {});
+    await staff(path, undefined, 401);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('migrations, seed and ingestion repeat; changed and stale chunks are reconciled', async () => {
   await migrate(db);
   await seed(db, base);
