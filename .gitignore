@@ -6,3 +6,5 @@ dist/
 *.log
 .playwright/
 .loopp-data/
+/loopp-support-agent-day1-handoff.zip
+/CODEX_HANDOFF.md
