@@ -2,6 +2,12 @@
 
 Loopp is a fictional online retailer. Its after-sales agent handles damaged deliveries, policy questions, simulated refunds and human review tickets. The three demo accounts and all orders, policies and amounts are synthetic.
 
+## Live demo
+
+- [Customer workspace](https://loopp-support-agent.onrender.com/) for chat, live voice, and saved requests.
+- [Demo observer](https://loopp-support-agent.onrender.com/demo) for live Agent activity and turn replay.
+- [Staff desk](https://loopp-support-agent.onrender.com/admin) for reviewing and replying to requests. Sign in with the staff access key provided by the demo owner.
+
 ## Run locally
 
 Use Node.js 20.18 or newer.
@@ -118,7 +124,7 @@ The local deployment check passed against PostgreSQL 17.12 with pgvector 0.8.7. 
 
 V2 passed the same local deployment check against a fresh PostgreSQL 17.12 and pgvector 0.8.7 container. The V2 checks also verified the second order selection, a single refund after repeated confirmation, and one marketplace policy recheck followed by a ticket.
 
-The hosted v1 release passed the Day 1 HTTPS smoke check and the full Chrome deployment check using Render PostgreSQL. The first full startup ran before the Blueprint populated `DATABASE_URL` and safely failed. Once the database binding synced, the release passed readiness, secure session cookies, SSE, cited decisions, idempotent refunds, escalation and fault recovery. [Hosted demo](https://loopp-support-agent.onrender.com)
+The hosted v1 release passed the Day 1 HTTPS smoke check and the full Chrome deployment check using Render PostgreSQL. The first full startup ran before the Blueprint populated `DATABASE_URL` and safely failed. Once the database binding synced, the release passed readiness, secure session cookies, SSE, cited decisions, idempotent refunds, escalation and fault recovery.
 
 After configuring the service key, the hosted WSS connection and OpenAI realtime transcription handshake passed. A hosted Chrome check with synthesized input received 5.15 seconds of OpenAI speech and recorded completed browser playback. Using a physical microphone, the project owner confirmed Avery's USD 29.00 simulated refund, observed the playback interruption in the interface, and retrieved the same refund reference in a follow-up.
 
