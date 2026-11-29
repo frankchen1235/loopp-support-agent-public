@@ -1,68 +1,91 @@
 import { randomUUID } from 'node:crypto';
 import { one } from './data.mjs';
-import { isConfirmation, isDamageClaim } from './model.mjs';
+import { hasReturnReason, isConfirmation, isDamageClaim } from './model.mjs';
 import { citationText, searchPolicies, damageEligibility } from './policies.mjs';
 import { findOrders, orderChoices } from './orders.mjs';
 
 const quoteMinutes = 10;
+const askReason = 'What’s the reason for the refund? For example, did it arrive damaged, or did you change your mind?';
 export const amount = (cents, currency) => currency + ' ' + Math.floor(cents / 100) + '.' + String(cents % 100).padStart(2, '0');
 
 export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund, date, now }) {
-  return async function refund({ session, account, text, intent, orderNumbers, signal, runtime, recordUsage, escalate, setDecision }) {
+  return async function refund({ session, account, text, intent, orderNumbers, selectingOrder, answeringReason,
+    signal, runtime, recordUsage, escalate, setDecision }) {
     const id = session.id;
     const tool = (name, operation, summarize) => runtime.run(name, operation, summarize, 'refund');
     const retry = (name, operation, summarize, role = 'refund') => runtime.retry(name, operation, summarize, role);
     if (intent === 'cancel') {
-      await db.query('UPDATE sessions SET pending_quote=NULL,claim_text=NULL WHERE id=$1', [id]);
-      return 'I cleared the pending refund quote. If you already confirmed a refund, you can still look up its reference.';
+      await db.query('UPDATE sessions SET pending_quote=NULL,claim_text=NULL,pending_order_choices=NULL,last_intent=NULL WHERE id=$1', [id]);
+      return session.pending_quote ? 'I cleared the pending refund quote. If you already confirmed a refund, you can still look up its reference.'
+        : 'I stopped the refund request.';
     }
     const pending = session.pending_quote;
+    if (intent === 'refund-reason' || (intent === 'confirm' && !pending && session.last_intent === 'refund-reason')) {
+      setDecision('refund-reason-required');
+      return askReason;
+    }
     const [orderNumber] = orderNumbers;
-    const claim = isDamageClaim(text) ? text : orderNumber ? session.claim_text : null;
+    const reportedReason = !selectingOrder && (isDamageClaim(text) || hasReturnReason(text)) ? text : null;
+    const claim = reportedReason ?? (selectingOrder || orderNumber ? session.claim_text : null);
     if (intent === 'damage' && !claim) return 'Did the item arrive damaged? Tell me what happened and which order it was.';
     if (intent === 'confirm' && (!isConfirmation(text) || !pending && !session.active_line)) {
       return 'I don’t have a refund quote to confirm. Tell me which item arrived damaged.';
     }
     if (orderNumbers.length > 1) {
-      if (intent === 'damage') {
-        await db.query('UPDATE sessions SET last_intent=$2,pending_quote=NULL,active_line=NULL,claim_text=$3 WHERE id=$1',
+      if (['damage', 'refund-request', 'return'].includes(intent) && !selectingOrder && !answeringReason) {
+        await db.query('UPDATE sessions SET last_intent=$2,pending_quote=NULL,active_line=NULL,claim_text=$3,pending_order_choices=NULL WHERE id=$1',
           [id, intent, claim]);
       }
       setDecision('order-selection-required');
       return 'Please choose one order number so I can look up the right item.';
     }
-    const { matches, needsSelection } = await retry('getOrder',
-      () => findOrders(db, { accountId: account.id, session, intent, orderNumber, text, claim, date: date() }),
+    const { matches, needsSelection, options } = await retry('getOrder',
+      () => findOrders(db, { accountId: account.id, session, intent, orderNumber, text, claim, date: date(), selectingOrder, answeringReason }),
       ({ matches, needsSelection }) => ({ matches: matches.length === 1 ? 'one' : matches.length ? 'multiple' : 'none',
         needsSelection: Boolean(needsSelection) || matches.length > 1 }));
     const order = matches.length === 1 && !needsSelection ? matches[0] : null;
-    if (!order && orderNumber && matches.length === 0) {
-      await db.query('UPDATE sessions SET pending_quote=NULL,active_line=NULL,last_intent=$2,claim_text=$3 WHERE id=$1', [id, intent, claim]);
+    if (!order && answeringReason) {
+      setDecision('refund-reason-required');
+      return 'I couldn’t match that to the selected order. ' + askReason;
+    }
+    if (!order && orderNumber && matches.length === 0 && !options?.some((item) => item.order_id === orderNumber)) {
+      if (!selectingOrder) {
+        await db.query('UPDATE sessions SET pending_quote=NULL,active_line=NULL,last_intent=$2,claim_text=$3,pending_order_choices=NULL WHERE id=$1',
+          [id, intent, claim]);
+      }
       return 'I couldn’t verify that order for this demo account. Check the order number or select the correct account.';
     }
     if (!order) {
-      await db.query('UPDATE sessions SET last_intent=$2,pending_quote=NULL,active_line=NULL,claim_text=$3 WHERE id=$1', [id, intent, claim]);
+      const candidates = options ?? matches;
+      const listed = candidates.length && candidates.length <= 5 ? candidates.map((item) => item.id) : null;
+      await db.query('UPDATE sessions SET last_intent=$2,pending_quote=NULL,active_line=NULL,claim_text=$3,pending_order_choices=$4 WHERE id=$1',
+        [id, intent, claim, listed]);
       setDecision('order-selection-required');
-      return orderChoices(matches);
+      if (intent === 'refund-request' && !candidates.length) return 'I couldn’t find a delivered order for this demo account.';
+      return orderChoices(candidates);
     }
-    if (order) {
-      await db.query('UPDATE sessions SET active_line=$2,last_intent=$3,claim_text=NULL,' +
-        'pending_quote=CASE WHEN active_line IS DISTINCT FROM $2 OR $3 = $4 THEN NULL ELSE pending_quote END WHERE id=$1',
-      [id, order.id, intent, 'damage']);
-      const previous = await one(db, 'SELECT reference FROM refunds WHERE session_id=$1 AND line_id=$2', [id, order.id]);
-      const receipt = previous?.reference ?? order.refund_reference;
-      if (receipt && ['status', 'confirm', 'damage', 'return'].includes(intent)) {
-        setDecision('existing-refund');
-        return 'The simulated refund for ' + order.product_name + ' (' + amount(order.paid_cents, order.currency) +
-          ') is complete. Refund reference: ' + receipt + '.';
-      }
+    const previous = await one(db, 'SELECT reference FROM refunds WHERE session_id=$1 AND line_id=$2', [id, order.id]);
+    const receipt = previous?.reference ?? order.refund_reference;
+    const nextIntent = intent === 'refund-request' ? (receipt ? 'status' : 'refund-reason') : intent;
+    await db.query('UPDATE sessions SET active_line=$2,last_intent=$3,claim_text=NULL,pending_order_choices=NULL,' +
+      "pending_quote=CASE WHEN active_line IS DISTINCT FROM $2 OR $4 IN ('damage','refund-request') THEN NULL ELSE pending_quote END WHERE id=$1",
+    [id, order.id, nextIntent, intent]);
+    if (receipt) {
+      setDecision('existing-refund');
+      return 'Your ' + order.product_name + ' was already refunded for ' + amount(order.paid_cents, order.currency) +
+        ' in this demo. Refund reference: ' + receipt + '.';
+    }
+    if (intent === 'refund-request') {
+      setDecision('refund-reason-required');
+      return 'You selected ' + order.product_name + ' (' + order.order_id + '). ' + askReason;
     }
     if (intent === 'status') return 'There’s no completed refund recorded for ' + order.product_name + '.';
     if (intent === 'confirm' && (!pending || pending.expiresAt <= now())) {
       return 'The quote is missing or has expired. Ask for a new refund quote before confirming.';
     }
     const purpose = ['confirm', 'damage'].includes(intent) ? 'damage' : 'information';
-    let query = intent === 'confirm' ? pending.query : intent === 'damage' ? claim : text;
+    let query = intent === 'confirm' ? pending.query : claim ?? text;
+    if (answeringReason && intent === 'damage') query += '\nRefund request for ' + order.product_name + '.';
     const search = (searchQuery, feedback = null) => retry('searchPolicies', () => searchPolicies(db, embedding, {
       query: searchQuery, tier: account.effectiveTier, sellerType: order.seller_type,
       sellerId: order.seller_id, purpose,

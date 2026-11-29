@@ -6,6 +6,8 @@ import pg from 'pg';
 
 const fixture = (path) => new URL('../fixtures/' + path, import.meta.url);
 const json = async (path) => JSON.parse(await readFile(fixture(path), 'utf8'));
+const demoAccounts = await json('accounts.json');
+export const demoAccountIds = demoAccounts.map(({ id }) => id);
 export const hash = (value) => createHash('sha256').update(value).digest('hex');
 export const one = async (db, sql, args) => (await db.query(sql, args)).rows[0];
 export const today = () => process.env.DEMO_BASE_DATE || new Date().toISOString().slice(0, 10);
@@ -52,9 +54,9 @@ export async function migrate(db) {
 }
 
 export async function seed(db, date = today(), { refresh = true } = {}) {
-  const [accounts, orders] = await Promise.all([json('accounts.json'), json('orders.json')]);
+  const orders = await json('orders.json');
   await db.transaction(async (tx) => {
-    for (const account of accounts) {
+    for (const account of demoAccounts) {
       const ends = account.membershipExpiresInDays == null ? null : addDays(date, account.membershipExpiresInDays);
       await tx.query('INSERT INTO customers VALUES ($1,$2,$3,$4) ON CONFLICT (id) ' +
         (refresh ? 'DO UPDATE SET name=excluded.name,tier=excluded.tier,membership_ends=excluded.membership_ends' : 'DO NOTHING'),

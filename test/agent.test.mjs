@@ -4,7 +4,7 @@ import { EventEmitter, once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import test, { after, before } from 'node:test';
 import WebSocket from 'ws';
-import { connect, migrate, one, seed } from '../server/data.mjs';
+import { addDays, connect, demoAccountIds, migrate, one, seed } from '../server/data.mjs';
 import { damageEligibility, embeddingProvider, ingest, readPolicies, searchPolicies } from '../server/policies.mjs';
 import { textProvider } from '../server/model.mjs';
 import { specialistProviders } from '../server/orchestration.mjs';
@@ -26,10 +26,22 @@ before(async () => {
   db = await connect({ url: '', directory: 'memory://' });
   await migrate(db);
   await seed(db, base);
+  await db.query("INSERT INTO customers VALUES ('demo-expired','Expired Plus test account','Plus',$1)", [addDays(base, -1)]);
+  await db.query("INSERT INTO order_lines VALUES ('line-1004','ORD-1004','demo-expired','headphones','Wave headphones'," +
+    "'direct','loopp',$1,2900,'USD','none',NULL)", [addDays(base, -14)]);
   await ingest(db, embedding);
-  agent = createAgent(db, { embedding, model, date: () => base, now: () => clock });
+  agent = createAgent(db, { embedding, model, date: () => base, now: () => clock,
+    accountIds: [...demoAccountIds, 'demo-expired'] });
 });
 after(async () => db?.close());
+
+test('the public demo exposes only Avery, Jordan, and Morgan and rejects retired sessions', async () => {
+  const publicAgent = createAgent(db, { embedding, model, date: () => base });
+  assert.deepEqual((await publicAgent.accounts()).map(({ name }) => name), ['Avery Park', 'Jordan Lee', 'Morgan Diaz']);
+  await assert.rejects(publicAgent.createSession('demo-expired'), { status: 400 });
+  const retired = await newSession('demo-expired');
+  await assert.rejects(publicAgent.snapshot(retired), { status: 404 });
+});
 
 test('migrations, seed and ingestion repeat; changed and stale chunks are reconciled', async () => {
   await migrate(db);
@@ -77,7 +89,7 @@ test('quotes before writing, confirms once, replays identical turn IDs, and isol
   assert.equal(snapshot.refunds.length, 1);
   const existing = snapshot.refunds[0].reference;
   assert.ok((await send(id, 'What’s the refund reference?')).includes(existing));
-  assert.match(await send(id, 'What is the refund status for ORD-1005?'), /RF-DEMO1005/);
+  assert.match(await send(id, 'What is the refund status for ORD-1005?'), /Pocket speaker was already refunded.*RF-DEMO1005/s);
   assert.equal((await agent.snapshot(await newSession())).refunds.length, 0);
 });
 
@@ -127,6 +139,88 @@ test('waits for selection between owned matches and confirms the selected order 
   assert.equal((await agent.snapshot(other)).quote, null);
 });
 
+test('understands spoken numbers, option positions and product names only for the listed orders', async () => {
+  const report = 'My headphones arrived damaged. Can I get a refund?';
+  for (const selection of ['1007', 'I’ll take the second one.', 'The Trail pair, please.', 'Option two, please.']) {
+    const session = await newSession();
+    assert.match(await send(session, report), /1\. ORD-1001.*2\. ORD-1007/s);
+    assert.match(await send(session, selection, { mode: 'voice' }), /USD 45\.00.*Trail headphones/s);
+    assert.equal((await agent.snapshot(session)).refunds.length, 0);
+  }
+
+  const session = await newSession();
+  await send(session, report);
+  for (const answer of ['the headphones', 'first one, the Trail pair', 'the one delivered last week', 'not the Trail pair']) {
+    assert.match(await send(session, answer, { mode: 'voice' }), /Which item or order number/);
+    assert.equal((await agent.snapshot(session)).quote, null);
+  }
+  assert.match(await send(session, '1006', { mode: 'voice' }), /couldn’t verify/);
+  assert.equal((await agent.snapshot(session)).quote, null);
+  assert.match(await send(session, 'The first one, please.', { mode: 'voice' }), /USD 29\.00.*Wave headphones/s);
+});
+
+test('a generic refund asks for an order and reason before evaluating the selected item', async () => {
+  const id = await newSession();
+  assert.match(await send(id, 'I want a refund.'), /1\. ORD-1001.*4\. ORD-1007/s);
+  assert.doesNotMatch(await send(id, yes), /RF-/);
+  assert.match(await send(id, 'The Trail pair, please.', { mode: 'voice' }), /You selected Trail headphones \(ORD-1007\).*reason/i);
+  const waiting = await agent.snapshot(id);
+  assert.equal(waiting.quote, null);
+  assert.equal(waiting.tickets.length, 0);
+  assert.match(await send(id, 'What is your return policy?'), /30 calendar days/);
+  assert.match(await send(id, yes), /reason for the refund/);
+  assert.match(await send(id, 'It arrived damaged.', { mode: 'voice' }), /USD 45\.00.*Trail headphones/s);
+  assert.equal((await agent.snapshot(id)).refunds.length, 0);
+  assert.match(await send(id, yes), /Refund reference: RF-/);
+  assert.equal((await agent.snapshot(id)).refunds.length, 1);
+});
+
+test('a generic refund confirms a single delivery and asks for the reason before escalating', async () => {
+  const id = await newSession('demo-standard');
+  assert.match(await send(id, 'I want a refund.'), /1\. ORD-1002/);
+  assert.equal((await agent.snapshot(id)).tickets.length, 0);
+  assert.match(await send(id, 'The first one.'), /You selected Wave headphones \(ORD-1002\).*reason/i);
+  assert.equal((await agent.snapshot(id)).tickets.length, 0);
+  assert.match(await send(id, 'I changed my mind.'), /return requires review.*CASE-/s);
+  const state = await agent.snapshot(id);
+  assert.equal(state.tickets[0].reason, 'return-needs-review');
+  assert.equal(state.quote, null);
+  assert.equal(state.refunds.length, 0);
+});
+
+test('a generic refund lists only delivered orders and clearly reports a seeded refund as historical', async () => {
+  const earlier = createAgent(db, { embedding, model, date: () => '2026-11-22' });
+  const id = await earlier.createSession('demo-plus');
+  const run = (text) => earlier.runTurn({ sessionId: id, turnId: randomUUID(), mode: 'chat', text });
+  const options = await run('I want a refund.');
+  assert.match(options, /ORD-1005.*ORD-1007/s);
+  assert.doesNotMatch(options, /ORD-100[12346]/);
+  assert.match(await run('ORD-1006'), /couldn’t verify/);
+  assert.match(await run('The Pocket speaker.'), /Pocket speaker was already refunded.*RF-DEMO1005/s);
+  const state = await earlier.snapshot(id);
+  assert.equal(state.quote, null);
+  assert.equal(state.refunds.length, 0);
+  assert.equal(state.tickets.length, 0);
+});
+
+test('damage reasons stay tied to the chosen order across demo accounts', async () => {
+  const cases = [
+    ['demo-standard', '1002', /14-calendar-day.*standard-returns/s],
+    ['demo-marketplace', '1003', /support ticket CASE-/],
+    ['demo-expired', '1004', /USD 29\.00.*standard-returns/s],
+  ];
+  for (const [accountId, order, expected] of cases) {
+    const id = await newSession(accountId);
+    assert.ok((await send(id, 'I want a refund.')).includes('1. ORD-' + order));
+    assert.match(await send(id, 'The first one.', { mode: 'voice' }), /reason for the refund/);
+    const waiting = await agent.snapshot(id);
+    assert.equal(waiting.quote, null);
+    assert.equal(waiting.tickets.length, 0);
+    assert.match(await send(id, 'It arrived damaged.', { mode: 'voice' }), expected);
+    assert.equal((await agent.snapshot(id)).refunds.length, 0);
+  }
+});
+
 test('records the domain handoff, corrects one wrong route, and keeps reserved orders read-only', async () => {
   const id = await newSession();
   assert.match(await send(id, 'Where is my order?'), /Order tracking.*not|Order tracking.*aren’t/);
@@ -167,7 +261,14 @@ test('independent Review Agent can veto a quote and cannot override the server�
     const snapshot = await reviewed.snapshot(id);
     assert.equal(snapshot.refunds.length, 0);
     assert.equal(snapshot.quote, null);
-    assert.equal(snapshot.traces.at(-2).metrics.modelTokens, account === 'demo-marketplace' ? 120 : 60);
+    const trace = snapshot.traces.at(-2);
+    assert.equal(trace.metrics.modelTokens, account === 'demo-marketplace' ? 120 : 60);
+    assert.ok(trace.metrics.estimatedCost > 0);
+    const prompt = trace.tools.find(({ tool }) => tool === 'reviewDamageProposal').detail.prompt;
+    assert.equal(prompt.template, 'review_damage_proposal');
+    assert.ok(prompt.instructions.includes('independently check'));
+    assert.ok(prompt.inputFields.includes('evidence'));
+    assert.equal(prompt.input, undefined);
   }
   assert.deepEqual(calls.map(({ name }) => name), ['assess_damage_policy', 'review_damage_proposal',
     'assess_damage_policy', 'review_damage_proposal', 'assess_damage_policy', 'review_damage_proposal']);
@@ -186,6 +287,17 @@ test('asks for a missing order, avoids leaking other orders, and continues with 
   assert.doesNotMatch(await send(id, yes), /RF-/);
   assert.doesNotMatch(await send(id, 'What if my headphones arrive broken?'), /offer a simulated refund/);
   assert.doesNotMatch(await send(id, 'My headphones were not damaged. Can I get a refund?'), /offer a simulated refund/);
+});
+
+test('an out-of-scope policy question creates a ticket without an ungrounded answer', async () => {
+  const id = await newSession();
+  const answer = await send(id, 'What is your asteroid mining policy?');
+  assert.match(answer, /couldn’t verify an applicable policy.*CASE-/s);
+  assert.doesNotMatch(answer, /Policy:/);
+  const state = await agent.snapshot(id);
+  assert.equal(state.tickets[0].reason, 'low-confidence-policy');
+  assert.equal(state.quote, null);
+  assert.equal(state.refunds.length, 0);
 });
 
 test('expires confirmations and rejects a new policy version after the quote', async () => {

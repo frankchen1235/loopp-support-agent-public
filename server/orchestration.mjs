@@ -86,7 +86,7 @@ export function createRefundReview({ specialists }) {
           if (!policyFields.decision.includes(response?.decision)) throw new Error('Invalid Policy Agent decision');
           recordUsage(response);
           return response;
-        }, ({ decision, model, tokens }) => ({ decision, feedback, model, tokens, retrieval: input.retrieval }));
+        }, ({ decision, model, tokens, prompt }) => ({ decision, feedback, model, tokens, prompt, retrieval: input.retrieval }));
         const review = await step('review', 'reviewDamageProposal', async () => {
           const response = await specialists.review({ ...input, policyDecision: policy.decision, rechecked: Boolean(feedback) }, signal);
           if (!reviewFields.decision.includes(response?.decision) || !reviewFields.focus.includes(response.focus)) {
@@ -94,8 +94,8 @@ export function createRefundReview({ specialists }) {
           }
           recordUsage(response);
           return response;
-        }, ({ decision, focus, model, tokens }) =>
-          ({ decision, focus, model, tokens, rechecked: Boolean(feedback), proposal: input.proposal }));
+        }, ({ decision, focus, model, tokens, prompt }) =>
+          ({ decision, focus, model, tokens, prompt, rechecked: Boolean(feedback), proposal: input.proposal }));
         return { input, policy, review };
       }
 

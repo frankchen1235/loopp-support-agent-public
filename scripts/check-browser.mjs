@@ -109,10 +109,14 @@ try {
     await input.fill(text);
     await page.getByRole('button', { name: 'Send', exact: true }).click();
   };
-  await send('My headphones arrived damaged. Can I get a refund?');
+  await send('I want a refund.');
   await page.getByText(/I found several matching orders/).filter({ hasText: /ORD-1001.*ORD-1007/s }).waitFor();
+  assert.deepEqual(await page.getByLabel('Demo account').locator('option').allTextContents(),
+    ['Avery Park · Plus', 'Jordan Lee · Standard', 'Morgan Diaz · Plus']);
   assert.equal(await page.getByText(/Pending refund/).count(), 0);
-  await send('ORD-1001');
+  await send('I’ll take the first one.');
+  await page.getByText(/You selected Wave headphones.*reason for the refund/).waitFor();
+  await send('It arrived damaged.');
   await page.getByText('Pending refund · USD 29.00. Confirm in chat or voice.').waitFor();
   const voiceButton = page.getByRole('button', { name: 'Start voice' });
   await page.evaluate(() => { window.denyMicrophone = true; });

@@ -336,6 +336,8 @@ function App() {
             <div><dt>Delivered PCM</dt><dd>{display(metrics?.audioSeconds, ' s')}</dd></div>
             <div><dt>Text estimate</dt><dd>{cost(metrics?.estimatedCost)}</dd></div>
             {trace.mode === 'voice' && <>
+              <div><dt>Transcribed audio</dt><dd>{display(metrics?.sttAudioSeconds, ' s')}</dd></div>
+              <div><dt>Voice response stream</dt><dd>{display(metrics?.audioStreamMs, ' ms')}</dd></div>
               <div><dt>Transcription estimate</dt><dd>{cost(metrics?.sttEstimatedCost)}</dd></div>
               <div><dt>Speech estimate</dt><dd>{cost(metrics?.ttsEstimatedCost)}</dd></div>
             </>}
@@ -343,7 +345,8 @@ function App() {
           <ol>{trace.tools.map((tool) => <li key={tool.step}>
             {stepLabel(tool.tool, tool.detail?.agent)} · {tool.status} · {display(tool.elapsedMs, ' ms')}
             {traceDecision(tool.tool, tool.detail) && <span> · {traceDecision(tool.tool, tool.detail)}</span>}
-            {tool.detail && <details><summary>Tool result</summary><pre>{JSON.stringify(tool.detail, null, 2)}</pre></details>}
+            {tool.detail && <details><summary>{tool.detail.prompt ? 'Prompt trace and tool result' : 'Tool result'}</summary>
+              <pre>{JSON.stringify(tool.detail, null, 2)}</pre></details>}
           </li>)}</ol>
         </>}
       </details>

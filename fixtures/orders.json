@@ -42,20 +42,6 @@
     "refundReference": null
   },
   {
-    "orderId": "ORD-1004",
-    "id": "line-1004",
-    "ownerId": "demo-expired",
-    "productType": "headphones",
-    "productName": "Wave headphones",
-    "sellerType": "direct",
-    "sellerId": "loopp",
-    "deliveredDaysAgo": 14,
-    "paidCents": 2900,
-    "currency": "USD",
-    "refundStatus": "none",
-    "refundReference": null
-  },
-  {
     "orderId": "ORD-1005",
     "id": "line-1005",
     "ownerId": "demo-plus",

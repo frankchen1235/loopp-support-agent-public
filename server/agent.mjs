@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { one, today } from './data.mjs';
+import { demoAccountIds, one, today } from './data.mjs';
 import { citationText, concepts, damageEligibility } from './policies.mjs';
 import { promptVersion } from './model.mjs';
 import { createRefundReview, specialistProviders } from './orchestration.mjs';
@@ -32,19 +32,23 @@ function contextAccount(account, date) {
 }
 
 export function createAgent(db, { embedding, model, date = today, now = Date.now, env = process.env,
-  specialists = specialistProviders(env) }) {
+  specialists = specialistProviders(env), accountIds = demoAccountIds }) {
   const { reviewDamage } = createRefundReview({ specialists });
   const refund = createRefundAgent({ db, embedding, reviewDamage, issueMockRefund, date, now });
   const running = new Set();
-  const activeSession = async (id) => isId(id) && one(db, 'SELECT * FROM sessions WHERE id=$1 AND ' + ageSql, [id]);
-  const inputRate = rate(env.LOOPP_TEXT_INPUT_USD_PER_MILLION);
-  const outputRate = rate(env.LOOPP_TEXT_OUTPUT_USD_PER_MILLION);
-  const sttRate = rate(env.LOOPP_STT_USD_PER_AUDIO_MINUTE);
-  const ttsRate = rate(env.LOOPP_TTS_USD_PER_AUDIO_MINUTE);
+  const activeSession = async (id) => isId(id) && one(db,
+    'SELECT * FROM sessions WHERE id=$1 AND owner_id=ANY($2::text[]) AND ' + ageSql, [id, accountIds]);
+  const knownText = ['gpt-4o-mini', 'gpt-4o-mini-2024-07-18'].includes(env.OPENAI_TEXT_MODEL || 'gpt-4o-mini');
+  const knownStt = (env.OPENAI_TRANSCRIBE_MODEL || 'gpt-live-transcribe') === 'gpt-live-transcribe';
+  const knownTts = (env.OPENAI_TTS_MODEL || 'gpt-4o-mini-tts') === 'gpt-4o-mini-tts';
+  const inputRate = rate(env.LOOPP_TEXT_INPUT_USD_PER_MILLION) ?? (knownText ? 0.15 : null);
+  const outputRate = rate(env.LOOPP_TEXT_OUTPUT_USD_PER_MILLION) ?? (knownText ? 0.60 : null);
+  const sttRate = rate(env.LOOPP_STT_USD_PER_AUDIO_MINUTE) ?? (knownStt ? 0.017 : null);
+  const ttsRate = rate(env.LOOPP_TTS_USD_PER_AUDIO_MINUTE) ?? (knownTts ? 0.015 : null);
 
   async function accounts() {
-    const result = await db.query('SELECT id,name,tier,membership_ends::text AS ends FROM customers ORDER BY ' +
-      "CASE id WHEN 'demo-plus' THEN 0 WHEN 'demo-standard' THEN 1 WHEN 'demo-marketplace' THEN 2 ELSE 3 END");
+    const result = await db.query('SELECT id,name,tier,membership_ends::text AS ends FROM customers ' +
+      'WHERE id=ANY($1::text[]) ORDER BY array_position($1::text[],id)', [accountIds]);
     return result.rows.map((account) => {
       const { effectiveTier, ...clientAccount } = contextAccount(account, date());
       return clientAccount;
@@ -52,7 +56,7 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
   }
 
   async function createSession(ownerId) {
-    if (typeof ownerId !== 'string' || !await one(db, 'SELECT id FROM customers WHERE id=$1', [ownerId])) {
+    if (!accountIds.includes(ownerId) || !await one(db, 'SELECT id FROM customers WHERE id=$1', [ownerId])) {
       throw new TurnError(400, 'Select a demo account.');
     }
     const id = randomUUID();
@@ -170,6 +174,7 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
         conflict: 'I found conflicting active policy terms.',
         irrelevant: 'I couldn’t find a policy that supports this request.',
         'low-confidence': 'I couldn’t verify enough policy evidence for an automatic refund.',
+        'low-confidence-policy': 'I couldn’t verify an applicable policy for that question.',
         'outside-auto-refund-limit': 'The item exceeds the automatic refund limit or uses a different currency.',
         'return-needs-review': 'This return requires review under the applicable terms.',
         'review-needs-human': 'I couldn’t verify the proposed refund.',
@@ -185,15 +190,16 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
         return contextAccount(row, date());
       }, ({ tier, contractStatus, effectiveTier }) => ({ tier, contractStatus, effectiveTier }));
       const request = await retry('selectNextStep', () => understandRequest(text, session, model, signal),
-        ({ intent, clarity, model, tokens, context, orderReferences }) =>
-          ({ intent, clarity, model, tokens: tokens ?? null, context, orderReferenceCount: orderReferences.length }), 'reasoning');
+        ({ intent, clarity, model, tokens, prompt, context, orderReferences }) =>
+          ({ intent, clarity, model, tokens: tokens ?? null, prompt, context, orderReferenceCount: orderReferences.length }), 'reasoning');
       recordUsage(request);
       empathetic = request.style === 'empathetic';
       const setDecision = (value) => { decision = value; };
       const orderNumber = request.orderReferences[0];
       return routeRequest({ request, tool, escalate, handlers: {
         refund: (intent) => refund({
-          session, account, text, intent, orderNumbers: request.orderReferences, signal, runtime, recordUsage, escalate, setDecision,
+          session, account, text, intent, orderNumbers: request.orderReferences, selectingOrder: request.selectingOrder,
+          answeringReason: request.answeringReason, signal, runtime, recordUsage, escalate, setDecision,
         }),
         faq: () => request.orderReferences.length > 1
           ? 'Please choose one order number so I can look up the right policy.'

@@ -1,6 +1,6 @@
 # Loopp Support
 
-Loopp is a fictional online retailer. Its after-sales agent handles damaged deliveries, policy questions, simulated refunds and human review tickets. The four demo accounts and all orders, policies and amounts are synthetic.
+Loopp is a fictional online retailer. Its after-sales agent handles damaged deliveries, policy questions, simulated refunds and human review tickets. The three demo accounts and all orders, policies and amounts are synthetic.
 
 ## Run locally
 
@@ -32,11 +32,15 @@ For frontend development, run `npm run dev` alongside the Node server on port 30
 
 ## Demo paths
 
-1. **Avery Park · Active Plus.** Send “My headphones arrived damaged. Can I get a refund?” Choose between the two account orders by typing `ORD-1001` or saying “Order number 1001.” The agent cites the Plus damage window and first-party refund rule and offers USD 29.00. Choosing `ORD-1007` instead offers USD 45.00 for Trail headphones. Say or type “Yes, please refund it.” During voice playback, interrupt and ask “What’s the refund reference?” Refresh and check the same reference in chat. Repeating confirmation returns the original receipt.
-2. **Jordan Lee · Standard.** Send the same damage request. The delivery is 18 days old and beyond the inclusive 14-day window. Casey Chen has an expired Plus membership and an order exactly 14 days old, so the same Standard rule permits a quote.
+1. **Avery Park · Active Plus.** Send “My headphones arrived damaged. Can I get a refund?” Choose from the numbered options by order number, product name or position. “The first one, please” selects Wave headphones for USD 29.00. “1007,” “the second one,” and “the Trail pair” select Trail headphones for USD 45.00. The quote cites the Plus damage window and first-party refund rule. Say or type “Yes, please refund it.” During playback, interrupt and ask “What’s the refund reference?” Refresh and check the same reference in chat. Repeating confirmation returns the original receipt.
+2. **Jordan Lee · Standard.** Send the same damage request. The delivery is 18 days old and beyond the inclusive 14-day window. The automated tests also check that an expired Plus membership uses the Standard window and qualifies at exactly 14 days.
 3. **Morgan Diaz · Marketplace.** Send the damage request. In **Turn details**, find the Review Agent’s request for seller terms, the Policy Agent’s targeted recheck, and the support ticket when no seller-specific clause is available. Select **Order lookup failure** and send another message to see an independent lookup retry in the same turn.
 
-For the seeded refund, on Avery’s account ask “What is the refund status for ORD-1005?” The existing reference is `RF-DEMO1005`.
+For the seeded refund, on Avery’s account ask “What is the refund status for ORD-1005?” The reply says the Pocket speaker was already refunded and gives the existing reference `RF-DEMO1005`.
+
+To try a different product, ask about a damaged Studio keyboard on Avery’s account. Its USD 79.00 price exceeds the automatic refund limit of USD 50.00, so the Refund Agent creates a support ticket.
+
+For a refund request with no product or reason, send “I want a refund.” The Refund Agent lists the account’s delivered orders. Choose an option and say what happened. For example, “The Trail pair, please” followed by “It arrived damaged” reaches the damage policy check, while “I changed my mind” opens a review ticket. Selection and the refund reason carry across chat and voice.
 
 To see the top-level dispatch, ask “Where is my order?” and open **Turn details**. The router selects the reserved Order & Delivery endpoint. Asking for a damaged-item refund selects the Refund Agent. A policy question selects the Policy FAQ Agent.
 
@@ -65,13 +69,13 @@ Final transcripts enter the same Request Router as chat. All business replies ca
 
 Quotes expire after ten minutes and bind the session, order line, paid cents, currency and active policy versions and hashes. A refund transaction checks those fields again against the current facts under the same lock used by ingestion. A unique session/order-line key prevents duplicate simulated refunds. Both the next turn and the session endpoint can recover a committed receipt after SSE or playback is interrupted. The browser stops and clears queued audio on barge-in. Server audio telemetry records playback separately from the business outcome.
 
-The trace shows completed and failed tools, sanitized error reasons, redacted input length and topics, citations, retrieval scores, first event, first answer and turn duration. Voice adds time from the end of an utterance to the first playable PCM, audio duration and playback status. Provider token counts use the API response when available. Set the optional price variables in `.env.example` to display text and audio estimates. Audio estimates use submitted/streamed PCM seconds and configured per-minute rates. Pricing and cost components unavailable from the provider are shown as unavailable.
+The trace shows completed and failed tools, sanitized error reasons, redacted input length and topics, citations, retrieval scores, first event, first answer and turn duration. OpenAI-backed steps display the prompt template, system instructions and input field names. Voice adds time from the end of an utterance to the first playable PCM, streaming duration and playback status. Text costs use reported tokens at standard uncached rates. Voice estimates use submitted or delivered PCM duration, with USD 0.017 per transcription minute and an approximate USD 0.015 per generated speech minute for the default models. The optional price variables in `.env.example` override these estimates. Models without a configured rate and calls without reported usage show unavailable. [OpenAI text pricing](https://developers.openai.com/api/docs/models/compare?model=gpt-4o-mini) · [Transcription model pricing](https://developers.openai.com/api/docs/models/gpt-live-transcribe) · [Speech model pricing](https://developers.openai.com/api/docs/models/gpt-4o-mini-tts)
 
 ## Retrieval and evaluation
 
 The English policy corpus is versioned with structured scope and authorization rules. Markdown chunks follow heading boundaries and split at paragraphs near 280 words for longer sections. Short sections stay intact. The index stores document, version, section, content hash and embedding model. Re-importing skips unchanged embeddings, updates changed chunks and evicts stale chunks. Publish changes to the policy terms and rule fields together under a new policy version.
 
-Retrieval filters active policies using the verified effective membership and seller scope before ranking by exact cosine similarity in pgvector. The default local provider uses lexical and hand-authored concept vectors. The damage path requires sufficient similarity for both the membership window and the refund authority. Missing, inapplicable and conflicting evidence cannot authorize a refund.
+Retrieval filters active policies using the verified effective membership and seller scope before ranking by exact cosine similarity in pgvector. The default local provider uses lexical and hand-authored concept vectors. The damage path requires sufficient similarity for both the membership window and the refund authority. Missing or conflicting evidence sends the request for human review. Policy FAQ questions without a sufficiently relevant match also create a review ticket.
 
 | Offline evaluation at threshold 0.41 | Expected decisions | Eligible clause hits | Appropriate escalations | Incorrect auto-approvals |
 | --- | ---: | ---: | ---: | ---: |
@@ -86,7 +90,7 @@ Set `OPENAI_API_KEY` in the server environment to enable live voice. Set `LOOPP_
 
 The [Render Blueprint](https://render.com/docs/infrastructure-as-code) defines a free Node web service and a free PostgreSQL 17 database. It injects the database's private connection string into `DATABASE_URL` and limits the database to private connections. The Blueprint pins the synthetic evaluation date to `2026-11-25` so the demo order ages and eligibility cases stay reproducible. Render's free database expires after 30 days. [Blueprint reference](https://render.com/docs/blueprint-spec) · [Render PostgreSQL extensions](https://render.com/docs/postgresql-extensions) · [Free service limits](https://render.com/docs/free)
 
-For the initial rollout, connect the private repository in Render and use the `codex/render-demo` branch for the Blueprint. Start that branch at Day 1 commit `8fb79abc9c2b2b2d081276357883041bb90b80a6` and check the hosted homepage, accounts and health. Fast-forward the same branch to the full release and sync the Blueprint to add the database. Full application startup runs migrations, seeds missing demo rows and ingests policies. The hosted service requires `DATABASE_URL`, and `/api/health` should return `dataReady: true` and `database: "postgres"`.
+Connect the repository in Render and select the branch you want to demonstrate. Set `LOOPP_TEXT=openai` and `OPENAI_API_KEY` in the service environment for live voice and text telemetry. Application startup runs migrations, seeds missing demo rows and ingests policies. The hosted service requires `DATABASE_URL`, and `/api/health` should return `dataReady: true`, `database: "postgres"` and `voiceEnabled: true`.
 
 Run the deployment acceptance check against the HTTPS URL shown by Render, using a fresh Chrome context and the synthetic demo accounts:
 
@@ -106,7 +110,7 @@ After configuring the service key, the hosted WSS connection and OpenAI realtime
 
 Local automated tests cover order disambiguation, scoped policy and price boundaries, the Review Agent’s veto, the single recheck limit, explicit confirmation, duplicate requests and the chat-to-voice receipt flow. The Chromium check uses Google Chrome (or `CHROME_PATH`), synthetic microphone input and mocked STT/TTS. It exercises order selection, permission-denial recovery, spoken confirmation, playback interruption, receipt lookup after reload, marketplace review and fault recovery.
 
-V3 local acceptance also exercised a wrong domain assignment followed by one reassignment. A Chrome check with synthetic speech and real OpenAI services selected an order by voice, waited for automatic socket renewal, and confirmed the same saved quote on the new connection. The browser opened the microphone once, and the session recorded one simulated refund.
+V3 local acceptance exercised a wrong domain assignment followed by one reassignment. A Chrome check with synthetic speech and real OpenAI services selected an order by voice, waited for automatic socket renewal, and confirmed the same saved quote on the new connection. The browser opened the microphone once, and the session recorded one simulated refund. The final check on PostgreSQL 16.14 with pgvector 0.8.2 also verified live prompt traces, reported text tokens, voice cost estimates, playback interruption and retrieval of the original receipt.
 
 ### Loom outline
 

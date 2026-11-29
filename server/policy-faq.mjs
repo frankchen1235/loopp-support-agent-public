@@ -19,7 +19,7 @@ export async function answerPolicyQuestion({ db, embedding, session, account, or
   }, signal), ({ decision, candidates, evidence }) => ({ decision, candidates, evidence }));
   setDecision(result.decision);
   const matches = result.candidates.filter((policy) => policy.score >= embedding.threshold && (!topic || policy.topic === topic));
-  if (!matches.length) return 'I couldn’t find an applicable policy. Tell me what happened and include the item or order number.';
+  if (!matches.length) return escalate('low-confidence-policy', order);
   const versions = new Set(matches.map((policy) => policy.id + '/' + policy.version));
   if (topic && versions.size > 1) return escalate('conflict', null, matches);
   const policy = matches[0];

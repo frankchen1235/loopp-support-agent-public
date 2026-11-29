@@ -18,12 +18,5 @@
     "tier": "Plus",
     "contractStatus": "active",
     "membershipExpiresInDays": 90
-  },
-  {
-    "id": "demo-expired",
-    "name": "Casey Chen",
-    "tier": "Plus",
-    "contractStatus": "expired",
-    "membershipExpiresInDays": -1
   }
 ]
