@@ -56,6 +56,8 @@ Each request has a persistent ID and keeps its transcript, selected order, and r
 
 To enable the staff desk, set `LOOPP_ADMIN_KEY` in the server environment to a strong random value of 24 characters or more, then restart the server. Open `/admin` and sign in with that key. The queue shows requests with conversation history. Open a request to view the transcript, the order, any escalation tickets, and the status history. Send a reply or update the status. A request in human review sends customer follow-ups to the staff desk. Staff can return it to the AI by setting it to **Open**. Customers see staff replies in their resumed conversation.
 
+Set `LOOPP_STAFF_QUEUE_SINCE` to an ISO UTC timestamp to show only requests updated at or after that time. Existing conversations remain available through their resume codes. A new customer message brings the request back into the queue. Clear the setting to show older requests again.
+
 The demo uses fictional accounts and a shared staff key. Customer access is granted by the resume code instead of the demo account selector. The customer page refreshes human-review requests when idle. The first release uses the existing chat and voice streams and keeps notification delivery inside the workspace.
 
 ## Demo observer

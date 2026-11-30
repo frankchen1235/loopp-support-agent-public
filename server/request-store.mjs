@@ -62,14 +62,15 @@ export function createRequestStore(db) {
     return row?.session_id;
   }
 
-  async function list(status) {
+  async function list(status, updatedSince = null) {
     if (status !== 'all' && !requestStatuses.includes(status)) throw new TurnError(400, 'Unknown request status.');
     return (await db.query(
       'SELECT r.id,r.status,r.updated_at,c.name AS customer_name,' +
       ' (SELECT reference FROM tickets WHERE session_id=r.session_id ORDER BY reference LIMIT 1) AS ticket' +
       ' FROM support_requests r JOIN sessions s ON s.id=r.session_id JOIN customers c ON c.id=s.owner_id' +
       " WHERE ($1='all' OR r.status=$1) AND EXISTS (SELECT 1 FROM messages WHERE session_id=s.id)" +
-      ' ORDER BY r.updated_at DESC,r.id DESC LIMIT 100', [status])).rows;
+      ' AND ($2::timestamptz IS NULL OR r.updated_at >= $2::timestamptz)' +
+      ' ORDER BY r.updated_at DESC,r.id DESC LIMIT 100', [status, updatedSince])).rows;
   }
 
   async function detail(id) {

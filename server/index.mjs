@@ -63,6 +63,12 @@ export function supportServer(agent, { env = process.env, voiceOptions, allowVoi
   const voiceEnabled = Boolean(env.OPENAI_API_KEY) || allowVoiceWithoutKey;
   const database = env.DATABASE_URL?.trim() ? 'postgres' : 'pglite';
   const staff = adminAuth(env.LOOPP_ADMIN_KEY);
+  const queueSince = env.LOOPP_STAFF_QUEUE_SINCE?.trim();
+  const queueSinceMs = queueSince ? Date.parse(queueSince) : null;
+  if (queueSinceMs !== null && !Number.isFinite(queueSinceMs)) {
+    throw new Error('LOOPP_STAFF_QUEUE_SINCE must be a valid ISO timestamp.');
+  }
+  const staffQueueSince = queueSinceMs === null ? null : new Date(queueSinceMs).toISOString();
   const { requestStore } = agent;
   const sessionIdFor = (request) => requestStore.resolveAccess(getCookie(request, sessionCookie));
   async function openRequest(request, response, id, status) {
@@ -113,7 +119,7 @@ export function supportServer(agent, { env = process.env, voiceOptions, allowVoi
             return json(response, 200, { authenticated: false });
           }
           if (path === '/api/admin/requests' && method === 'GET') {
-            return json(response, 200, await requestStore.list(url.searchParams.get('status') ?? 'all'));
+            return json(response, 200, await requestStore.list(url.searchParams.get('status') ?? 'all', staffQueueSince));
           }
           const match = path.match(/^\/api\/admin\/requests\/([^/]+)$/);
           if (match && method === 'GET') return json(response, 200, await requestStore.detail(match[1]));
