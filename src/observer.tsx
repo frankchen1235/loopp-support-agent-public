@@ -21,6 +21,7 @@ const decisions: Record<string, string> = {
   'order-selection-required': 'Awaiting order selection', 'refund-reason-required': 'Awaiting refund reason',
   quoted: 'Awaiting refund confirmation', 'refund-committed': 'Simulated refund issued',
   'existing-refund': 'Existing refund found', declined: 'Refund declined',
+  'damage-after-delivery': 'After-delivery damage is ineligible', 'damage-origin-required': 'Waiting for damage details',
   'staff-follow-up': 'Sent to human support', incomplete: 'Applicable policy missing',
   conflict: 'Conflicting policies', 'low-confidence-policy': 'Insufficient policy evidence',
   'return-needs-review': 'Return needs review', 'customer-requested': 'Customer requested human support',

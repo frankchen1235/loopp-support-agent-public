@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { one } from './data.mjs';
-import { hasReturnReason, isConfirmation, isDamageClaim } from './model.mjs';
+import { damageOrigin, hasReturnReason, isConfirmation, isDamageClaim } from './model.mjs';
 import { citationText, searchPolicies, damageEligibility } from './policies.mjs';
 import { findOrders, orderChoices } from './orders.mjs';
 
 const quoteMinutes = 10;
 const askReason = 'What’s the reason for the refund? For example, did it arrive damaged, or did you change your mind?';
+const askOrigin = 'Was the item already damaged when it arrived, or did the damage happen afterward?';
 export const amount = (cents, currency) => currency + ' ' + Math.floor(cents / 100) + '.' + String(cents % 100).padStart(2, '0');
 
 export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund, date, now }) {
@@ -20,6 +21,17 @@ export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund
         : 'I stopped the refund request.';
     }
     const pending = session.pending_quote;
+    const origin = damageOrigin(text);
+    if (origin === 'after-delivery') {
+      await db.query('UPDATE sessions SET pending_quote=NULL,claim_text=NULL,pending_order_choices=NULL,last_intent=NULL WHERE id=$1', [id]);
+      setDecision('damage-after-delivery');
+      return 'Damage that happened after delivery doesn’t qualify for an automatic refund under the damaged-delivery policy. You can ask for human support if you’d like us to review the case.';
+    }
+    if (origin === 'unclear' && ['damage', 'refund-reason'].includes(intent)) {
+      await db.query("UPDATE sessions SET pending_quote=NULL,claim_text=NULL,pending_order_choices=NULL,last_intent='refund-reason' WHERE id=$1", [id]);
+      setDecision('damage-origin-required');
+      return askOrigin;
+    }
     if (intent === 'refund-reason' || (intent === 'confirm' && !pending && session.last_intent === 'refund-reason')) {
       setDecision('refund-reason-required');
       return askReason;
@@ -27,7 +39,7 @@ export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund
     const [orderNumber] = orderNumbers;
     const reportedReason = !selectingOrder && (isDamageClaim(text) || hasReturnReason(text)) ? text : null;
     const claim = reportedReason ?? (selectingOrder || orderNumber ? session.claim_text : null);
-    if (intent === 'damage' && !claim) return 'Did the item arrive damaged? Tell me what happened and which order it was.';
+    if (intent === 'damage' && !isDamageClaim(claim)) return askOrigin;
     if (intent === 'confirm' && (!isConfirmation(text) || !pending && !session.active_line)) {
       return 'I don’t have a refund quote to confirm. Tell me which item arrived damaged.';
     }
@@ -72,7 +84,7 @@ export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund
     const receipt = previous?.reference ?? order.refund_reference;
     const nextIntent = intent === 'refund-request' ? (receipt ? 'status' : 'refund-reason') : intent;
     await db.query('UPDATE sessions SET active_line=$2,last_intent=$3,claim_text=NULL,pending_order_choices=NULL,' +
-      "pending_quote=CASE WHEN active_line IS DISTINCT FROM $2 OR $4 IN ('damage','refund-request') THEN NULL ELSE pending_quote END WHERE id=$1",
+      "pending_quote=CASE WHEN active_line IS DISTINCT FROM $2 OR $4 IN ('damage','refund-request','return') THEN NULL ELSE pending_quote END WHERE id=$1",
     [id, order.id, nextIntent, intent]);
     if (receipt) {
       setDecision('existing-refund');
@@ -84,8 +96,9 @@ export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund
       return 'You selected ' + order.product_name + ' (' + order.order_id + '). ' + askReason;
     }
     if (intent === 'status') return 'There’s no completed refund recorded for ' + order.product_name + '.';
-    if (intent === 'confirm' && (!pending || pending.expiresAt <= now())) {
-      return 'The quote is missing or has expired. Ask for a new refund quote before confirming.';
+    if (intent === 'confirm' && (!pending || pending.expiresAt <= now() || !isDamageClaim(pending.claim))) {
+      if (pending) await db.query('UPDATE sessions SET pending_quote=NULL WHERE id=$1', [id]);
+      return 'The quote is missing, expired, or no longer valid. Ask for a new refund quote before confirming.';
     }
     const purpose = ['confirm', 'damage'].includes(intent) ? 'damage' : 'information';
     let query = intent === 'confirm' ? pending.query : claim ?? text;
@@ -140,7 +153,7 @@ export function createRefundAgent({ db, embedding, reviewDamage, issueMockRefund
     signal.throwIfAborted();
     await db.query('UPDATE sessions SET pending_quote=$2 WHERE id=$1', [id, JSON.stringify({
       id: randomUUID(), sessionId: id, lineId: order.id, paidCents: order.paid_cents, currency: order.currency,
-      expiresAt: now() + quoteMinutes * 60_000, query,
+      expiresAt: now() + quoteMinutes * 60_000, claim, query,
       versions: result.evidence.map((p) => [p.id, p.version, p.policyHash].join('/')).sort().join('|'),
     })]);
     setDecision('quoted');

@@ -1,4 +1,4 @@
-import { getOrderNumbers, hasReturnReason, isDamageClaim, localIntent } from './model.mjs';
+import { damageOrigin, getOrderNumbers, hasReturnReason, localIntent } from './model.mjs';
 
 const registry = {
   refund: { intents: ['damage', 'refund-request', 'refund-reason', 'return', 'status', 'confirm', 'cancel'], available: true },
@@ -14,17 +14,19 @@ export async function understandRequest(text, session, model, signal) {
   const priorIntent = session.last_intent === 'return' && !session.active_line && !session.claim_text
     ? 'refund-request' : session.last_intent;
   const recognized = localIntent(text, priorIntent);
+  const origin = damageOrigin(text);
+  const refundInProgress = Boolean(session.pending_quote || session.claim_text || priorIntent === 'refund-reason');
+  const afterDeliveryReport = origin === 'after-delivery' && (recognized === 'return' || refundInProgress);
   const waitingForOrder = !session.active_line && ['damage', 'return', 'refund-request'].includes(priorIntent);
-  const canContinue = waitingForOrder && ['clarify', priorIntent].includes(recognized) &&
-    !isDamageClaim(text) && !hasReturnReason(text);
+  const canContinue = waitingForOrder && ['clarify', priorIntent].includes(recognized) && !origin && !hasReturnReason(text);
   const orderReferences = getOrderNumbers(text, { allowBare: canContinue });
   const selectingOrder = canContinue && Boolean(orderReferences.length || session.pending_order_choices?.length);
   const answeringReason = session.last_intent === 'refund-reason' && Boolean(session.active_line) &&
-    ['clarify', 'refund-request', 'return', 'damage'].includes(recognized) &&
+    ['clarify', 'refund-request', 'refund-reason', 'return', 'damage'].includes(recognized) &&
     !(recognized === 'refund-request' && orderReferences.length);
   const reasonIntent = ['return', 'damage'].includes(recognized) ? recognized : 'refund-reason';
-  const explicit = answeringReason ? reasonIntent : selectingOrder ? priorIntent : recognized;
-  const choice = selectingOrder || answeringReason || ['confirm', 'cancel', 'refund-request'].includes(explicit)
+  const explicit = afterDeliveryReport ? 'return' : answeringReason ? reasonIntent : selectingOrder ? priorIntent : recognized;
+  const choice = afterDeliveryReport || selectingOrder || answeringReason || ['confirm', 'cancel', 'refund-request', 'refund-reason'].includes(explicit)
     ? { intent: explicit, model: 'local-rules' }
     : await model(text, priorIntent, signal);
   const clarity = choice.clarity ?? (choice.intent === 'clarify' ? 'ambiguous' : 'clear');

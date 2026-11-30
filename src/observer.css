@@ -64,8 +64,19 @@
 .agent-node strong { font-size: .84rem; line-height: 1.25; }
 .agent-node span { color: #bad7ce; font-size: .72rem; line-height: 1.3; }
 .agent-node small { font-weight: 700; font-size: .67rem; line-height: 1.25; color: #c8f0da; }
-.agent-node[data-state='completed'] { border-color: #629985; }
-.agent-node[data-state='routed'] { border-color: #a7d8c5; border-style: dashed; }
+.agent-node[data-state='completed'], .agent-node[data-state='routed'] {
+  background: #326958;
+  border-color: #91c8b3;
+  animation: agent-activated 850ms ease-out;
+}
+.agent-node[data-state='routed'] { border-style: dashed; }
+@keyframes agent-activated {
+  from { box-shadow: inset 0 0 0 2px #c4f5de; }
+  to { box-shadow: inset 0 0 0 2px transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-node[data-state='completed'], .agent-node[data-state='routed'] { animation: none; }
+}
 .agent-node[data-state='running'], .agent-node[data-state='replay'] {
   background: #d7f8e9;
   color: #133e33;

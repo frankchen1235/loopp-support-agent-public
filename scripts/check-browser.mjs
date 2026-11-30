@@ -176,6 +176,13 @@ try {
   await timeline.getByText('Demo fault: tool.failed', { exact: true }).waitFor();
   await page.getByRole('log').getByText(/support ticket CASE-/).nth(1).waitFor();
   assert.ok((await observer.boundingBox()).x > (await input.boundingBox()).x);
+  const inactiveBackground = await architecture.locator('[data-agent="orders"][data-state="idle"]')
+    .evaluate(node => getComputedStyle(node).backgroundColor);
+  for (const agent of ['supervisor', 'reasoning', 'router', 'refund']) {
+    const node = architecture.locator('[data-agent="' + agent + '"][data-state="completed"]');
+    await node.waitFor();
+    assert.notEqual(await node.evaluate(element => getComputedStyle(element).backgroundColor), inactiveBackground, agent);
+  }
 
   const view = observer.getByLabel('View', { exact: true });
   await view.selectOption({ label: 'Turn 1 · chat' });

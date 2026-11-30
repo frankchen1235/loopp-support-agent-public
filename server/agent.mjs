@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { demoAccountIds, one, today } from './data.mjs';
 import { citationText, concepts, damageEligibility } from './policies.mjs';
-import { promptVersion } from './model.mjs';
+import { isDamageClaim, promptVersion } from './model.mjs';
 import { createRefundReview, specialistProviders } from './orchestration.mjs';
 import { amount, createRefundAgent } from './refund.mjs';
 import { answerPolicyQuestion } from './policy-faq.mjs';
@@ -79,7 +79,8 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
     }
     return {
       accountId: session.owner_id, request, messages: messages.rows, refunds: refunds.rows, tickets: tickets.rows,
-      quote: ['OPEN', 'REFERRED'].includes(request.status) && session.pending_quote?.expiresAt > now() ? {
+      quote: ['OPEN', 'REFERRED'].includes(request.status) && session.pending_quote?.expiresAt > now() &&
+        isDamageClaim(session.pending_quote.claim) ? {
         amount: amount(session.pending_quote.paidCents, session.pending_quote.currency), expiresAt: session.pending_quote.expiresAt,
       } : null,
       traces: [...trace.values()], fault: session.fault,
@@ -102,6 +103,7 @@ export function createAgent(db, { embedding, model, date = today, now = Date.now
       const freshMember = await one(tx, 'SELECT *, membership_ends::text AS ends FROM customers WHERE id=$1 FOR SHARE', [account.id]);
       const current = locked.pending_quote;
       if (!freshOrder || !freshMember || !current || current.id !== quote.id || current.expiresAt <= now() ||
+          !isDamageClaim(current.claim) || current.claim !== quote.claim ||
           current.sessionId !== id || current.lineId !== freshOrder.id || current.paidCents !== freshOrder.paid_cents ||
           current.currency !== freshOrder.currency || freshOrder.refund_status !== 'none' || freshOrder.seller_type !== 'direct') return null;
       // Serialize against ingestion and compare the entire active authorization scope, including new conflicting versions.

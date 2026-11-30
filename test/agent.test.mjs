@@ -274,6 +274,45 @@ test('a generic refund asks for an order and reason before evaluating the select
   assert.equal((await agent.snapshot(id)).refunds.length, 1);
 });
 
+test('self-inflicted and after-delivery damage cannot produce a refund, even after an earlier quote', async () => {
+  for (const [reason, mode] of [
+    ['I damaged it myself.', 'chat'],
+    ['I dropped it yesterday and it broke.', 'voice'],
+    ['It arrived intact. It broke after delivery.', 'chat'],
+    ['It arrived damaged, but I actually caused the damage.', 'voice'],
+  ]) {
+    const id = await newSession();
+    await send(id, 'I want a refund.');
+    await send(id, 'The first one, please.');
+    assert.match(await send(id, reason, { mode }), /doesn’t qualify for an automatic refund/, reason);
+    assert.doesNotMatch(await send(id, yes, { mode }), /Refund reference: RF-/);
+    const state = await agent.snapshot(id);
+    assert.equal(state.quote, null);
+    assert.equal(state.refunds.length, 0);
+    assert.ok(!state.traces.at(-2).tools.some(({ tool }) => tool === 'searchPolicies'));
+  }
+
+  const id = await newSession();
+  assert.match(await send(id, damage), /USD 29\.00/);
+  assert.match(await send(id, 'Actually, I broke it myself, if that matters.', { mode: 'voice' }), /doesn’t qualify/);
+  assert.equal((await agent.snapshot(id)).quote, null);
+  assert.doesNotMatch(await send(id, yes), /Refund reference: RF-/);
+  assert.equal((await agent.snapshot(id)).refunds.length, 0);
+});
+
+test('ambiguous damage asks about its origin and quotes require a verified arrival claim', async () => {
+  const id = await newSession();
+  await send(id, 'I want a refund.');
+  await send(id, 'The first one, please.');
+  assert.match(await send(id, 'The headphones are broken.'), /already damaged when it arrived/);
+  assert.equal((await agent.snapshot(id)).quote, null);
+  assert.match(await send(id, 'They arrived broken.', { mode: 'voice' }), /USD 29\.00/);
+  await db.query("UPDATE sessions SET pending_quote=pending_quote - 'claim' WHERE id=$1", [id]);
+  assert.equal((await agent.snapshot(id)).quote, null);
+  assert.doesNotMatch(await send(id, yes), /Refund reference: RF-/);
+  assert.equal((await agent.snapshot(id)).refunds.length, 0);
+});
+
 test('a generic refund confirms a single delivery and asks for the reason before escalating', async () => {
   const id = await newSession('demo-standard');
   assert.match(await send(id, 'I want a refund.'), /1\. ORD-1002/);
